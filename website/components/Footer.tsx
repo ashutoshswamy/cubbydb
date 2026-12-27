@@ -1,8 +1,8 @@
-import { GlobeAltIcon } from "@heroicons/react/24/outline";
+import { BugAntIcon, GlobeAltIcon } from "@heroicons/react/24/outline";
 import Link from "next/link";
-import { FaGithub, FaLinkedin, FaXTwitter } from "react-icons/fa6";
+import { FaGithub, FaLinkedin, FaNpm, FaXTwitter } from "react-icons/fa6";
 import { DOCS, docUrl } from "@/lib/docs";
-import { MAKER } from "@/lib/site";
+import { MAKER, NPM, REPO } from "@/lib/site";
 
 /** The pages that are not guides. */
 const START = ["", "studio", "reference", "limits"];
@@ -13,6 +13,12 @@ const GROUPS = [
 
 /** Heroicons has no company logos. These are from Font Awesome Free (CC BY 4.0). */
 const ICONS = { Website: GlobeAltIcon, GitHub: FaGithub, LinkedIn: FaLinkedin, X: FaXTwitter };
+
+const PROJECT = [
+  { name: "Source", url: REPO, Icon: FaGithub },
+  { name: "npm", url: NPM, Icon: FaNpm },
+  { name: "Report a bug", url: `${REPO}/issues`, Icon: BugAntIcon },
+];
 
 export function Footer() {
   return (
@@ -30,6 +36,10 @@ export function Footer() {
           <ul>{docs.map((doc) => <li key={doc.slug}><Link href={docUrl(doc)}>{doc.title}</Link></li>)}</ul>
         </nav>
       ))}
+      <nav aria-label="Project">
+        <h2>Project</h2>
+        <ul>{PROJECT.map(({ name, url, Icon }) => <li key={name}><a href={url}><Icon aria-hidden="true" />{name}</a></li>)}</ul>
+      </nav>
       <nav aria-label="Developer">
         <h2>Developer</h2>
         <ul>

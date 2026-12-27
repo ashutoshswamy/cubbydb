@@ -91,9 +91,10 @@ svg { flex: none; width: 20px; height: 20px; }
 .top nav a:hover { background: var(--halo); color: var(--ink); }
 .top .side { display: flex; align-items: center; justify-self: end; gap: 6px; }
 .top .primary { min-height: 44px; }
-.theme { display: none; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 22px; background: none; color: var(--muted); cursor: pointer; }
-.theme:hover { background: var(--halo); color: var(--ink); }
-.theme svg { width: 20px; height: 20px; }
+.theme, .repo { display: grid; place-items: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 22px; background: none; color: var(--muted); cursor: pointer; }
+.theme { display: none; }
+.theme:hover, .repo:hover { background: var(--halo); color: var(--ink); }
+.theme svg, .repo svg { width: 20px; height: 20px; }
 /* Without scripts the page follows the device, and there is no button. */
 [data-theme] .theme { display: grid; }
 [data-theme="light"] .theme .sun, [data-theme="dark"] .theme .moon { display: none; }
@@ -228,7 +229,7 @@ svg { flex: none; width: 20px; height: 20px; }
 .missing h1 { font-size: clamp(28px, 3vw, 40px); }
 .missing > p:not(.lookup) { margin: 10px 0 28px; color: var(--muted); }
 
-footer { display: grid; grid-template-columns: 1.7fr repeat(3, 1fr); gap: 48px 32px; padding: 72px max(24px, calc((100% - var(--wide)) / 2)) 32px; border-top: 1px solid var(--line); font-size: 16px; }
+footer { display: grid; grid-template-columns: 1.7fr repeat(4, 1fr); gap: 48px 32px; padding: 72px max(24px, calc((100% - var(--wide)) / 2)) 32px; border-top: 1px solid var(--line); font-size: 16px; }
 footer .brand { margin-top: -10px; }
 .about p { max-width: 32ch; margin-top: 14px; color: var(--muted); }
 footer h2 { margin-bottom: 10px; font: 500 16px/1.5 var(--sans); }
@@ -405,6 +406,13 @@ td { padding: 11px 16px 11px 0; vertical-align: top; border-top: 1px solid var(-
   .primary, .copy, .calls button { transform: none; }
 }
 
+@media (max-width: 1100px) {
+  footer { grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 40px 24px; }
+  .about { grid-column: 1 / -1; }
+}
+@media (max-width: 760px) {
+  footer { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 @media (max-width: 900px) {
   :root { --pad: 24px; --width: calc(100% - 32px); }
   .head { padding-block: 56px 32px; }
@@ -440,7 +448,7 @@ td { padding: 11px 16px 11px 0; vertical-align: top; border-top: 1px solid var(-
 }
 @media (max-width: 640px) {
   .top { grid-template-columns: 1fr auto auto; padding: 0 8px 0 16px; }
-  .top .primary { display: none; }
+  .top :is(.primary, .repo) { display: none; }
   .top nav { gap: 0; }
   /* Room for the theme button. The docs menu and the footer have this link too. */
   .top nav a:last-child { display: none; }
@@ -466,8 +474,7 @@ td { padding: 11px 16px 11px 0; vertical-align: top; border-top: 1px solid var(-
   .fit .body { grid-template-columns: minmax(0, 1fr); }
   .fit .body > div { padding-block: 32px 40px; }
   .fit .body > div + div { border-left: 0; border-top: 1px solid var(--line); }
-  footer { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 36px 24px; padding-block: 48px 32px; }
-  .about { grid-column: 1 / -1; }
+  footer { gap: 36px 24px; padding-block: 48px 32px; }
   footer li a { padding-block: 10px; }
   .turn { grid-auto-flow: row; }
   .turn a { min-height: 104px; padding: 22px 24px; }

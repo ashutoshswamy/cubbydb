@@ -4,7 +4,8 @@ import "@fontsource-variable/geist-mono";
 import type { Metadata, Viewport } from "next";
 import Link from "next/link";
 import type { ReactNode } from "react";
-import { DESCRIPTION, MAKER, SITE, TITLE } from "@/lib/site";
+import { FaGithub } from "react-icons/fa6";
+import { DESCRIPTION, MAKER, REPO, SITE, TITLE } from "@/lib/site";
 import { THEME_SCRIPT } from "@/lib/theme";
 import { Footer } from "@/components/Footer";
 import { Theme } from "@/components/Theme";
@@ -46,6 +47,7 @@ export default function Layout({ children }: { children: ReactNode }) {
             <Link href="/docs/reference">Reference</Link>
           </nav>
           <div className="side">
+            <a className="repo" href={REPO} aria-label="CubbyDB on GitHub" title="CubbyDB on GitHub"><FaGithub aria-hidden="true" /></a>
             <Theme />
             <Link className="primary" href="/docs">Get started</Link>
           </div>

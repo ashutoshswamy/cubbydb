@@ -13,7 +13,7 @@ import { Shot } from "@/components/Shot";
 import { Switch } from "@/components/Switch";
 import { highlight } from "@/lib/highlight";
 import { SAMPLES } from "@/lib/samples";
-import { DESCRIPTION, PERSON, SITE } from "@/lib/site";
+import { DESCRIPTION, NPM, PERSON, REPO, SITE } from "@/lib/site";
 
 export const metadata: Metadata = { alternates: { canonical: "/" } };
 
@@ -101,7 +101,7 @@ export default async function Home() {
         { "@type": "WebSite", "@id": `${SITE}/#website`, name: "CubbyDB", url: SITE, description: DESCRIPTION, publisher: { "@id": PERSON["@id"] } },
         {
           "@type": "SoftwareApplication", "@id": `${SITE}/#software`, name: "CubbyDB", url: SITE, description: DESCRIPTION, image: `${SITE}/opengraph-image.png`,
-          applicationCategory: "DeveloperApplication", operatingSystem: "macOS, Windows, Linux", softwareRequirements: "Node.js 22.16 or newer",
+          applicationCategory: "DeveloperApplication", operatingSystem: "macOS, Windows, Linux", softwareRequirements: "Node.js 22.16 or newer", downloadUrl: NPM, sameAs: [REPO, NPM],
           license: "https://opensource.org/license/mit", offers: { "@type": "Offer", price: 0, priceCurrency: "USD" }, author: { "@id": PERSON["@id"] },
         },
         PERSON,
