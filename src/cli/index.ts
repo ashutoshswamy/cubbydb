@@ -1,20 +1,18 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { Writable } from "node:stream";
 import { parseArgs } from "node:util";
 import type { Backend } from "../core/backend.js";
 import { hashPassword } from "../core/crypto.js";
-import type { ExportData } from "../core/engine.js";
+import { readImport } from "../core/importers.js";
 import { Local } from "../core/local.js";
 import { checkName } from "../core/path.js";
-import { readQuickDb } from "../core/quickdb.js";
 import { isRemoteUrl, Remote } from "../core/remote.js";
 import { sync } from "../core/sync.js";
 import { startStudio } from "../server/index.js";
-import { parseExact, roundedMessage } from "../server/json.js";
 
 const HELP = `Usage: cubbydb <command>
 
@@ -28,7 +26,9 @@ A <db> is a CubbyDB file, or a postgres:// or mysql:// URL.
 
   backup <file> <new file>  Copy a database, even while it is in use
   export <db> [file]        Write everything as JSON to a file, or to the screen
-  import <db> <file>        Add data from a JSON export or a quick.db file
+  import <db> <file>        Add data from JSON, CSV, or a quick.db, Enmap or Keyv file
+      --table <name>        Table for JSON and CSV files (default: main)
+      --key <field>         Field or column that holds the key (default: id)
       --skip-existing       Keep the current value of keys that already exist
       --dry-run             Only count what would change
   sync <file> <url>         Exchange changes between a local file and a server
@@ -61,6 +61,8 @@ function readArgs() {
         "public-url": { type: "string" },
         "skip-existing": { type: "boolean" },
         "dry-run": { type: "boolean" },
+        table: { type: "string" },
+        key: { type: "string" },
         role: { type: "string" },
         version: { type: "boolean" },
         help: { type: "boolean", short: "h" },
@@ -112,18 +114,6 @@ async function studio(db = "cubby.sqlite"): Promise<void> {
   for (const signal of ["SIGINT", "SIGTERM"] as const) {
     process.once(signal, () => void running.close().then(() => process.exit(0)));
   }
-}
-
-function readImport(file: string): ExportData {
-  assertExists(file);
-  const start = Buffer.alloc(15);
-  const fd = openSync(file, "r");
-  readSync(fd, start, 0, 15, 0);
-  closeSync(fd);
-  if (start.toString() === "SQLite format 3") return readQuickDb(file);
-  const { value, rounded } = parseExact(readFileSync(file, "utf8"));
-  if (rounded) fail(roundedMessage(rounded));
-  return value as ExportData;
 }
 
 async function askPassword(): Promise<string> {
@@ -191,7 +181,9 @@ async function main(): Promise<void> {
     return console.log(`Saved ${resolve(b)}`);
   }
   if (command === "import" && a && b && !c) {
-    const data = readImport(b);
+    assertExists(b);
+    const { table, key } = values;
+    const data = readImport(b, { ...(table !== undefined && { table }), ...(key !== undefined && { key }) });
     const preview = values["dry-run"] ?? false;
     const existing = values["skip-existing"] ? "skip" : "replace";
     const r = await withDatabase(a, (backend) => backend.write(backend.engine.import(data, { preview, existing })));

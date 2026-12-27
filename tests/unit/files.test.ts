@@ -1,7 +1,7 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { describe, expect, test, vi } from "vitest";
-import { CubbyDB, readQuickDb, RemoteDB } from "../../src/core/index.js";
+import { CubbyDB, readImport, readQuickDb, RemoteDB, type ReadImportOptions } from "../../src/core/index.js";
 import { tempFile } from "../tmp.js";
 
 const code = (value: string) => expect.objectContaining({ name: "CubbyError", code: value });
@@ -35,11 +35,25 @@ test("a file from before history kept expiries is upgraded", async () => {
   await old.set("k", 2);
   await old.close();
   const raw = new DatabaseSync(path);
-  raw.exec("ALTER TABLE cubby_history DROP COLUMN expires_at; PRAGMA user_version = 2");
+  raw.exec("DROP TABLE cubby_index_rows; DROP TABLE cubby_indexes; ALTER TABLE cubby_history DROP COLUMN expires_at; PRAGMA user_version = 2");
   raw.close();
   const db = new CubbyDB({ path });
   expect(await db.undo("k")).toBe(true);
   expect(await db.get("k")).toBe(1);
+  await db.close();
+});
+
+test("a file from before indexes is upgraded", async () => {
+  const path = tempFile();
+  const old = new CubbyDB({ path });
+  await old.set("k", { n: 1 });
+  await old.close();
+  const raw = new DatabaseSync(path);
+  raw.exec("DROP TABLE cubby_index_rows; DROP TABLE cubby_indexes; PRAGMA user_version = 3");
+  raw.close();
+  const db = new CubbyDB({ path });
+  await db.index("n");
+  expect(await db.count({ where: { n: 1 } })).toBe(1);
   await db.close();
 });
 
@@ -116,6 +130,56 @@ test("a quick.db file is imported without being changed", async () => {
   const other = tempFile();
   await new CubbyDB({ path: other }).close();
   expect(() => readQuickDb(other)).toThrow(code("DATABASE_ERROR"));
+});
+
+test("Enmap and Keyv files are imported", async () => {
+  const at = Date.now() + 60_000;
+  const read = (sql: string) => {
+    const path = tempFile();
+    const raw = new DatabaseSync(path);
+    raw.exec(sql);
+    raw.close();
+    return readImport(path).tables;
+  };
+  // As Enmap 6 writes it.
+  expect(read(`
+    CREATE TABLE points (key text PRIMARY KEY, value text);
+    CREATE TABLE 'internal::autonum' (enmap TEXT PRIMARY KEY, lastnum INTEGER);
+    INSERT INTO points VALUES ('ann', '{"t":0,"v":{"a":{"t":2,"v":1},"d":{"t":6,"v":"1970-01-01T00:00:00.000Z"},"n":{"t":5},"u":{"t":7},"l":{"t":4,"v":[{"t":1,"v":"x"}]},"s":{"t":11,"v":[{"t":2,"v":1}]}}}'), ('n', '{"t":2,"v":5}');`,
+  )).toEqual([{ name: "points", entries: [{ key: "ann", value: { a: 1, d: "1970-01-01T00:00:00.000Z", n: null, l: ["x"], s: [1] } }, { key: "n", value: 5 }] }]);
+  // Older versions store plain JSON.
+  expect(read(`CREATE TABLE points (key text PRIMARY KEY, value text); INSERT INTO points VALUES ('ann', '{"t":1}'), ('n', '5');`))
+    .toEqual([{ name: "points", entries: [{ key: "ann", value: { t: 1 } }, { key: "n", value: 5 }] }]);
+  expect(read(`
+    CREATE TABLE "keyv" (key VARCHAR(255) NOT NULL, value TEXT, namespace VARCHAR(255) NOT NULL DEFAULT '', expires BIGINT DEFAULT NULL, UNIQUE(key, namespace));
+    INSERT INTO keyv VALUES ('a:b', '{"value":{"x":1},"expires":${at}}', 'ns', ${at}), ('plain', '{"value":[1]}', '', NULL);`,
+  )).toEqual([{ name: "ns", entries: [{ key: "a:b", value: { x: 1 }, expiresAt: at }] }, { name: "main", entries: [{ key: "plain", value: [1] }] }]);
+  expect(read(`CREATE TABLE keyv (key VARCHAR(255) PRIMARY KEY, value TEXT); INSERT INTO keyv VALUES ('ns:a', '{"value":1,"expires":null}');`))
+    .toEqual([{ name: "ns", entries: [{ key: "a", value: 1 }] }]);
+  expect(() => read("CREATE TABLE other (x)")).toThrow(code("DATABASE_ERROR"));
+});
+
+test("JSON and CSV files are imported", async () => {
+  const read = (name: string, text: string, options?: ReadImportOptions) => {
+    const path = `${tempFile()}.${name}`;
+    writeFileSync(path, text);
+    return readImport(path, options).tables;
+  };
+  // lowdb: every name becomes a key, so paths stay the same.
+  expect(read("json", '{"users":[{"id":1}],"n":2}')).toEqual([{ name: "main", entries: [{ key: "users", value: [{ id: 1 }] }, { key: "n", value: 2 }] }]);
+  expect(read("json", '[{"slug":"a"}]', { table: "posts", key: "slug" })).toEqual([{ name: "posts", entries: [{ key: "a", value: { slug: "a" } }] }]);
+  for (const text of ['[{"a":1}]', "[1]", '[{"id":1},{"id":"1"}]', '{"id":123456789012345678}', "5", "{"]) expect(() => read("json", text), text).toThrow(code("INVALID_VALUE"));
+
+  const csv = '\uFEFFid,name,coins,on,zip\r\n123456789012345678,"Ann ""A"", Jr",5,true,007\r\n\r\n2,"two\nlines",-1.5,false,\r\n';
+  expect(read("csv", csv)).toEqual([{
+    name: "main",
+    entries: [
+      { key: "123456789012345678", value: { id: "123456789012345678", name: 'Ann "A", Jr', coins: 5, on: true, zip: "007" } },
+      { key: "2", value: { id: "2", name: "two\nlines", coins: -1.5, on: false } },
+    ],
+  }]);
+  expect(read("csv", "id,a\n1,")).toEqual([{ name: "main", entries: [{ key: "1", value: { id: 1 } }] }]);
+  for (const text of ['id,a\n1,"x', "id,a\n1", "id,id\n1,2", "a\n1", 'id\n1"2']) expect(() => read("csv", text), text).toThrow(code("INVALID_VALUE"));
 });
 
 test("a remote database reports a bad address and an unreachable server", async () => {

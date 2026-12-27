@@ -1,6 +1,6 @@
 ## Install
 
-You need Node.js 22.16 or newer. Nothing is compiled, so there are no build tools to set up.
+You need Node.js 22.16 or newer, or a current version of Bun or Deno. Nothing is compiled, so there are no build tools to set up.
 
 ```sh
 npm install cubbydb

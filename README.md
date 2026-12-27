@@ -17,7 +17,13 @@ A key-value database for Node.js that lives in one local file, with a browser ap
 npm install cubbydb
 ```
 
-Needs Node.js 22.16 or newer. Nothing to compile.
+Needs Node.js 22.16 or newer, or a current Bun or Deno. Nothing to compile.
+
+Or start from a Discord bot, an API or a command line tool:
+
+```sh
+npm create cubbydb my-app
+```
 
 ## Save and read
 
@@ -90,7 +96,7 @@ await db.undo("ann"); // back again
 ```js
 // Save several changes together, or none of them
 await db.transaction((tx) => {
-  tx.add("ann.balance", -50);
+  tx.sub("ann.balance", 50);
   tx.add("bo.balance", 50);
 });
 
@@ -99,17 +105,27 @@ await db.set("code_ann", "492817", { ttl: 10 * 60 * 1000 });
 
 // Keep separate sets of keys
 await db.table("guilds").set("42", { prefix: "!" });
+
+// The 10 richest
+await db.list({ sort: "balance", desc: true, limit: 10 });
+
+// Hear about changes, also those made by another process
+await db.watch("ann.balance", (balance) => console.log(balance));
+
+// At most 5 per minute
+const { allowed } = await db.table("limits").limit("ann", { max: 5, per: 60_000 });
 ```
 
 ```sh
 npx cubbydb backup ./data/cubby.sqlite ./backup.sqlite   # copy it, even while in use
 npx cubbydb export ./data/cubby.sqlite data.json         # everything as JSON
-npx cubbydb import ./data/cubby.sqlite ./json.sqlite     # bring data over from quick.db
+npx cubbydb import ./data/cubby.sqlite ./json.sqlite     # bring data over from quick.db, Enmap, Keyv, JSON or CSV
 ```
 
 | To | Read |
 | --- | --- |
 | Use Postgres or MySQL, or sync a file with one | [Postgres and MySQL](https://cubbydb.ashutoshswamy.in/docs/servers) |
+| Cache, limit, or store sessions and Keyv data | [Caching and limits](https://cubbydb.ashutoshswamy.in/docs/caching) |
 | Give other people access to Studio | [Accounts](https://cubbydb.ashutoshswamy.in/docs/studio#accounts) |
 | Encrypt your data | [Encryption](https://cubbydb.ashutoshswamy.in/docs/encryption) |
 | Look up a method, option or command | [Reference](https://cubbydb.ashutoshswamy.in/docs/reference) |

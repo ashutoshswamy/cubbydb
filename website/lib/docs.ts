@@ -10,7 +10,8 @@ export const DOCS = [
   { slug: "studio", title: "Studio", description: "Browse, search, filter and edit your data in the browser, alone or with accounts.", search: { title: "CubbyDB Studio: browse and edit a SQLite key-value database", description: "Open your CubbyDB database in the browser to search, filter and edit entries as JSON, restore earlier versions, and share access through accounts." } },
   { slug: "data", title: "Reading and writing", description: "Paths, tables, lists, filters and transactions.", search: { title: "Paths, tables, filters and transactions in Node.js", description: "How to read and write nested values with paths, separate data into tables, list and filter entries, and save several changes in one transaction." } },
   { slug: "history", title: "History and expiry", description: "Undo a change, restore an earlier value, or let a key disappear on its own.", search: { title: "Undo changes and set expiring keys in Node.js", description: "Bring back an earlier value after a mistake, even after a delete, and make keys such as login codes disappear by themselves after a set time." } },
-  { slug: "backup", title: "Backup and import", description: "Copy a database, move data as JSON, and switch from quick.db.", search: { title: "Back up, export to JSON and move from quick.db", description: "Copy a CubbyDB database while your app is running, export and import it as JSON, and bring over the data of an existing quick.db bot." } },
+  { slug: "caching", title: "Caching and limits", description: "Cache slow results, limit how often something happens, and store sessions or Keyv data.", search: { title: "Cache, rate limit and store Express sessions in SQLite", description: "Cache slow results with an expiry, limit requests per user, and keep express-session or Keyv data in one local SQLite file, without running Redis." } },
+  { slug: "backup", title: "Backup and import", description: "Copy a database, move data as JSON, and switch from quick.db, Enmap, Keyv or lowdb.", search: { title: "Back up, export to JSON and move from quick.db or Enmap", description: "Copy a CubbyDB database while your app is running, export and import JSON or CSV, and bring over the data of quick.db, Enmap, Keyv or lowdb." } },
   { slug: "servers", title: "Postgres and MySQL", description: "Use the same methods on a database server, on serverless hosts, or in sync with a local file.", search: { title: "Use a Postgres or MySQL key-value store in Node.js", description: "Use the same key-value methods on Postgres or MySQL, run them on serverless hosts, or keep a local file in sync with your database server." } },
   { slug: "encryption", title: "Encryption", description: "Encrypt stored values, and know what stays readable.", search: { title: "Encrypt a SQLite key-value database in Node.js", description: "Encrypt stored values and their history with AES-256-GCM using one option, see what stays readable, and encrypt a database you already have." } },
   { slug: "reference", title: "Reference", description: "Every method, option, command, flag and error code.", search: { title: "API reference: methods, options, commands, errors", description: "Every CubbyDB method, constructor option, command line command, flag, environment variable and error code, each with a short explanation." } },
@@ -23,7 +24,7 @@ export const docUrl = ({ slug }: Doc) => (slug ? `/docs/${slug}` : "/docs");
 /** How the list beside the pages is divided, in the same reading order. */
 export const GROUPS = [
   { name: "Start here", slugs: ["", "studio"] },
-  { name: "Guides", slugs: ["data", "history", "backup", "servers", "encryption"] },
+  { name: "Guides", slugs: ["data", "history", "caching", "backup", "servers", "encryption"] },
   { name: "Look it up", slugs: ["reference", "limits"] },
 ];
 
@@ -48,7 +49,7 @@ export interface Section {
   rows: Row[];
 }
 
-const LABELS: Record<string, string> = { sh: "Terminal", js: "JavaScript", nginx: "Caddyfile", gitignore: ".gitignore" };
+const LABELS: Record<string, string> = { sh: "Terminal", js: "JavaScript", ts: "TypeScript", nginx: "Caddyfile", gitignore: ".gitignore" };
 
 const marked = new Marked({
   renderer: {

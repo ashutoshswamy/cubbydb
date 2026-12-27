@@ -33,20 +33,26 @@ const OPERATORS: Record<keyof Conditions, (value: unknown, wanted: unknown) => b
     : typeof value === "string" && typeof wanted === "string" && value.includes(wanted),
 };
 
-export function compileWhere(where: Where): (value: unknown) => boolean {
+/** Every condition of a filter, one by one. */
+export function conditionsOf(where: Where): { field: string; name: keyof Conditions; wanted: unknown }[] {
   if (typeof where !== "object" || where === null || Array.isArray(where)) {
     throw new CubbyError("INVALID_VALUE", "where must be an object of fields and conditions.");
   }
-  const tests = Object.entries(where).flatMap(([field, condition]) => {
-    const parts = fieldParts(field);
+  return Object.entries(where).flatMap(([field, condition]) => {
     const conditions = typeof condition === "object" && condition !== null ? condition : { eq: condition };
     return Object.entries(conditions).map(([name, wanted]) => {
       if (!Object.hasOwn(OPERATORS, name)) {
         throw new CubbyError("INVALID_VALUE", `Unknown condition "${name}" for "${field}". Use ${Object.keys(OPERATORS).join(", ")}.`);
       }
-      const test = OPERATORS[name as keyof Conditions];
-      return (value: unknown) => test(readAt(value, parts), wanted);
+      return { field, name: name as keyof Conditions, wanted };
     });
+  });
+}
+
+export function compileWhere(where: Where): (value: unknown) => boolean {
+  const tests = conditionsOf(where).map(({ field, name, wanted }) => {
+    const parts = fieldParts(field);
+    return (value: unknown) => OPERATORS[name](readAt(value, parts), wanted);
   });
   return (value) => tests.every((test) => test(value));
 }

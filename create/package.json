@@ -1,0 +1,21 @@
+{
+  "name": "create-cubbydb",
+  "version": "0.1.0",
+  "description": "Start a Discord bot, an API or a command line tool that saves its data with CubbyDB.",
+  "keywords": ["cubbydb", "create", "template", "discord", "express", "sqlite"],
+  "homepage": "https://cubbydb.ashutoshswamy.in",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ashutoshswamy/cubbydb.git",
+    "directory": "create"
+  },
+  "license": "MIT",
+  "author": "Ashutosh Swamy",
+  "type": "module",
+  "engines": { "node": ">=22.16" },
+  "bin": { "create-cubbydb": "index.js" },
+  "files": ["index.js", "templates"],
+  "scripts": {
+    "prepack": "node -e \"fs.rmSync('templates',{recursive:true,force:true});for(const [to,from] of [['bot','discord-bot'],['api','express-app'],['cli','cli']])for(const file of ['index.js','package.json'])fs.cpSync('../examples/'+from+'/'+file,'templates/'+to+'/'+file)\""
+  }
+}

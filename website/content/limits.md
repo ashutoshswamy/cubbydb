@@ -8,7 +8,9 @@ They can share one file on the same machine. One writes at a time and the others
 
 ## Large tables
 
-A field filter and a search in values read through the whole table. Give `list` a `prefix` to keep that short.
+A search in values, and a filter or sort on a field without an [index](/docs/data#indexes), read through the whole table. Add an index, or give `list` a `prefix`, to keep that short.
+
+Every deleted or expired key leaves a small note behind, so that sync can tell the other side. Caches and limits with millions of different keys are better kept in a file of their own that you can delete.
 
 ## The ExperimentalWarning
 

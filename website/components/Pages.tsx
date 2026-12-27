@@ -1,7 +1,7 @@
 "use client";
 
 import {
-  AdjustmentsHorizontalIcon, ArchiveBoxIcon, BookOpenIcon, ChevronDownIcon, ClockIcon, CodeBracketIcon, LockClosedIcon, RocketLaunchIcon, ServerStackIcon, WindowIcon,
+  AdjustmentsHorizontalIcon, ArchiveBoxIcon, BoltIcon, BookOpenIcon, ChevronDownIcon, ClockIcon, CodeBracketIcon, LockClosedIcon, RocketLaunchIcon, ServerStackIcon, WindowIcon,
 } from "@heroicons/react/24/outline";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
@@ -15,7 +15,7 @@ interface Page {
 }
 
 const ICONS: Record<string, ComponentType> = {
-  "": RocketLaunchIcon, studio: WindowIcon, data: CodeBracketIcon, history: ClockIcon, backup: ArchiveBoxIcon,
+  "": RocketLaunchIcon, studio: WindowIcon, data: CodeBracketIcon, history: ClockIcon, caching: BoltIcon, backup: ArchiveBoxIcon,
   servers: ServerStackIcon, encryption: LockClosedIcon, reference: BookOpenIcon, limits: AdjustmentsHorizontalIcon,
 };
 

@@ -6,7 +6,7 @@ import { Decoration, type DecorationSet } from "@codemirror/view";
 import { classHighlighter } from "@lezer/highlight";
 import { basicSetup, EditorView } from "codemirror";
 import { useEffect, useRef } from "react";
-import { parseExact, roundedMessage } from "../../src/server/json.js";
+import { parseExact, roundedMessage } from "../../src/core/json.js";
 import { newLines } from "./fields";
 
 /** Returns what is wrong with the text, or undefined if it can be saved. */

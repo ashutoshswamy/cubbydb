@@ -8,7 +8,7 @@ import { startStudio } from "../../src/server/index.js";
 import { tempFile } from "../tmp.js";
 
 const code = (value: string) => expect.objectContaining({ name: "CubbyError", code: value });
-const TABLES = ["entries", "history", "deletions", "counter", "meta", "users", "tables"].map((name) => `cubby_${name}`);
+const TABLES = ["index_rows", "indexes", "entries", "history", "deletions", "counter", "meta", "users", "tables"].map((name) => `cubby_${name}`);
 
 async function wipe(url: string): Promise<void> {
   if (url.startsWith("mysql")) {
@@ -70,6 +70,159 @@ describe.each(targets)("on %s", (_name, url, options) => {
     const first = await db.list({ prefix: "user_", limit: 1 });
     expect(first).toEqual({ entries: [{ key: "user_1", value: "user_1" }], cursor: "user_1" });
     expect((await db.list({ prefix: "user_", limit: 1, cursor: first.cursor! })).entries[0]!.key).toBe("user_2");
+  });
+
+  test("sub, update, count, clear and tables", async () => {
+    await db.set("ann", { balance: 500 });
+    expect(await db.sub("ann.balance", 50)).toBe(450);
+    expect(await db.sub("bo", 5)).toBe(-5);
+    await expect(db.sub("ann", 1)).rejects.toEqual(code("TYPE_MISMATCH"));
+    await expect(db.sub("bo", "1" as never)).rejects.toEqual(code("INVALID_VALUE"));
+    expect(await db.update<number>("ann.balance", (n = 0) => n * 2)).toBe(900);
+    expect(await db.update<number>("new", (n = 7) => n)).toBe(7);
+    await expect(db.update("ann", () => { throw new Error("mine"); })).rejects.toThrow("mine");
+    await expect(db.update("ann", () => undefined)).rejects.toEqual(code("INVALID_VALUE"));
+    expect(await db.get("ann")).toEqual({ balance: 900 });
+    expect(await db.count()).toBe(3);
+    expect(await db.count({ prefix: "a" })).toBe(1);
+    expect(await db.count({ where: { balance: { gt: 1 } } })).toBe(1);
+    const logs = db.table("logs");
+    for (let i = 0; i < 3; i++) await logs.set(`k${i}`, i);
+    expect(await db.tables()).toEqual([{ name: "logs", count: 3 }, { name: "main", count: 3 }]);
+    expect(await logs.clear()).toBe(3);
+    expect(await logs.count()).toBe(0);
+    expect(await logs.undo("k1")).toBe(true);
+    expect(await logs.get("k1")).toBe(1);
+    expect(await db.dropTable("logs")).toBe(true);
+    expect(await db.dropTable("logs")).toBe(false);
+    expect((await db.tables()).map(({ name }) => name)).toEqual(["main"]);
+    expect(await db.count()).toBe(3);
+  });
+
+  test("updates made together are all counted", async () => {
+    await Promise.all(Array.from({ length: 10 }, () => db.update<number>("n", (n = 0) => n + 1)));
+    expect(await db.get("n")).toBe(10);
+  });
+
+  // Every query must give the same answer with an index as without one.
+  test("sorting and filtering, with and without an index", async () => {
+    const values: unknown[] = [5, -3, 2.5, 5, 0, 1e300, 40, "b", "a", "é", "😀", "\u{ffff}", `${"x".repeat(70)}1`, `${"x".repeat(70)}2`, "", true, false, null, [1], { a: 1 }];
+    const plain = db.table("plain");
+    const fast = db.table("fast");
+    const numbers = db.table("numbers");
+    const encrypted = options.encryptionKey !== undefined;
+    if (encrypted) {
+      await expect(fast.index("v")).rejects.toEqual(code("INVALID_VALUE"));
+    } else await numbers.index("v");
+    for (const [i, v] of values.entries()) {
+      await plain.set(`k${i}`, { v });
+      await fast.set(`k${i}`, { v });
+      if (typeof v === "number") await numbers.set(`k${i}`, { v });
+    }
+    for (const table of [plain, fast, numbers]) await table.set("none", { w: 1 });
+    // Half of it exists before the index and half is written after.
+    if (!encrypted) await fast.index("v");
+    for (const table of [plain, fast]) {
+      await table.set("k0", { v: 6 });
+      await table.delete("k6");
+      await table.set("late", { v: 7 });
+      await table.set("gone", { v: 8 }, { ttl: 1 });
+    }
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const all = async (table: typeof plain, query: object) => {
+      const found = [];
+      let cursor: string | undefined;
+      do {
+        const page = await table.list({ ...query, limit: 3, ...(cursor !== undefined && { cursor }) });
+        found.push(...page.entries.map(({ key }) => key));
+        cursor = page.cursor;
+      } while (cursor !== undefined);
+      return found;
+    };
+    const wanted = [5, 2.5, 0, -100, "a", "", "x".repeat(70), `${"x".repeat(70)}1`, "😀", "\u{ffff}", true, false, null];
+    for (const v of wanted) {
+      for (const name of ["eq", "ne", "gt", "gte", "lt", "lte"]) {
+        const query = { where: { v: { [name]: v } } };
+        expect(await all(fast, query), `${name} ${v}`).toEqual(await all(plain, query));
+      }
+    }
+    for (const desc of [false, true]) {
+      const order = await all(plain, { sort: "v", desc });
+      expect(await all(fast, { sort: "v", desc })).toEqual(order);
+      expect(order).toHaveLength(15);
+      const ascending = ["k1", "k4", "k2", "k0", "k3", "k6", "k5"];
+      expect(await all(numbers, { sort: "v", desc })).toEqual(desc ? ascending.reverse() : ascending);
+      const some = { sort: "v", desc, prefix: "k", where: { v: { gte: 1 } } };
+      expect(await all(numbers, some)).toEqual(desc ? ["k5", "k6", "k3", "k0", "k2"] : ["k2", "k0", "k3", "k6", "k5"]);
+    }
+    await expect(plain.list({ sort: "v", cursor: "k1" })).rejects.toEqual(code("INVALID_VALUE"));
+    await expect(plain.list({ desc: true })).rejects.toEqual(code("INVALID_VALUE"));
+    const scores = db.table("scores");
+    for (const [key, n] of [["a", 1], ["b", 3], ["c", 2]] as const) await scores.set(key, n);
+    expect((await scores.list({ sort: true, desc: true, limit: 2 })).entries).toEqual([{ key: "b", value: 3 }, { key: "c", value: 2 }]);
+
+    if (encrypted) return;
+    await write(engine().renameTable("fast", "renamed"));
+    const renamed = db.table("renamed");
+    expect(await all(renamed, { where: { v: 7 } })).toEqual(["late"]);
+    await renamed.set("later", { v: 7 });
+    expect(await all(renamed, { where: { v: 7 } })).toEqual(["late", "later"]);
+    expect(await renamed.dropIndex("v")).toBe(true);
+    expect(await renamed.dropIndex("v")).toBe(false);
+    expect(await all(renamed, { where: { v: 7 } })).toEqual(["late", "later"]);
+    await db.dropTable("numbers");
+    await numbers.set("k", { v: 1 });
+    expect(await all(numbers, { sort: "v" })).toEqual(["k"]);
+  });
+
+  test("watching for changes", async () => {
+    await db.set("ann", { balance: 1, name: "Ann" });
+    const balances: unknown[] = [];
+    const changes: unknown[] = [];
+    const stop = await db.watch("ann.balance", (value) => balances.push(value));
+    await db.table("logs").watch((change) => changes.push(change));
+    // Another connection, as another process would have.
+    const other = url ? new RemoteDB({ url, ...options }) : new CubbyDB({ path: Database.backendOf(db).location, ...options });
+    await other.set("ann.name", "Annie");
+    await other.set("ann.balance", 2);
+    await other.table("logs").set("l", 1);
+    await expect.poll(() => balances, { timeout: 5000 }).toEqual([2]);
+    await expect.poll(() => changes, { timeout: 5000 }).toEqual([{ key: "l", value: 1 }]);
+    await other.delete("ann");
+    await other.table("logs").delete("l");
+    await expect.poll(() => balances, { timeout: 5000 }).toEqual([2, undefined]);
+    await expect.poll(() => changes, { timeout: 5000 }).toEqual([{ key: "l", value: 1 }, { key: "l", value: undefined }]);
+    stop();
+    await other.set("ann.balance", 3);
+    await other.table("logs").set("m", 1);
+    await expect.poll(() => changes.length, { timeout: 5000 }).toBe(3);
+    expect(balances).toHaveLength(2);
+    await other.close();
+  });
+
+  test("limits and caches", async () => {
+    const limits = db.table("limits");
+    const results = await Promise.all(Array.from({ length: 5 }, () => limits.limit("ip", { max: 3, per: 1500 })));
+    expect(results.filter(({ allowed }) => allowed)).toHaveLength(3);
+    expect(results.map(({ remaining }) => remaining).sort()).toEqual([0, 0, 0, 1, 2]);
+    const denied = await limits.limit("ip", { max: 3, per: 1500 });
+    expect(denied.allowed).toBe(false);
+    expect(denied.resetIn).toBeLessThanOrEqual(1500);
+    await new Promise((resolve) => setTimeout(resolve, denied.resetIn + 20));
+    expect(await limits.limit("ip", { max: 3, per: 1500 })).toMatchObject({ allowed: true, remaining: 2 });
+    expect(await limits.history("ip")).toEqual([]);
+    await db.set("coins", 5);
+    await expect(db.limit("coins", { max: 1, per: 1000 })).rejects.toEqual(code("TYPE_MISMATCH"));
+    await expect(limits.limit("x", { max: 0, per: 1000 })).rejects.toEqual(code("INVALID_VALUE"));
+
+    let made = 0;
+    const make = async () => ({ n: ++made, at: new Date(0) });
+    const both = await Promise.all([db.cache("w", 60_000, make), db.cache("w", 60_000, make)]);
+    expect(both).toEqual([{ n: 1, at: "1970-01-01T00:00:00.000Z" }, { n: 1, at: "1970-01-01T00:00:00.000Z" }]);
+    expect(await db.cache("w", 60_000, make)).toEqual(both[0]);
+    await expect(db.cache("bad", 1000, () => Promise.reject(new Error("down")))).rejects.toThrow("down");
+    expect(await db.cache("bad", 1000, () => 1)).toBe(1);
   });
 
   test("expiring keys", async () => {

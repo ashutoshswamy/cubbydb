@@ -51,3 +51,20 @@ jobs:
         with: { name: package, path: smoke }
       - run: npm init -y && npm i ./cubbydb-*.tgz && node ../tests/smoke.mjs
         working-directory: smoke
+  runtimes:
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        run: ["bun", "deno run -A"]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24 }
+      - uses: oven-sh/setup-bun@v2
+      - uses: denoland/setup-deno@v2
+      - uses: actions/download-artifact@v4
+        with: { name: package, path: smoke }
+      - run: npm init -y && npm i ./cubbydb-*.tgz && ${{ matrix.run }} ../tests/smoke.mjs
+        working-directory: smoke

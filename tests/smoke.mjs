@@ -1,7 +1,7 @@
 // Checks an installed copy: node smoke.mjs, run from a folder where cubbydb is installed.
 import assert from "node:assert/strict";
 import { execSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -31,6 +31,9 @@ const run = (args, env = {}) => {
 assert.equal(run(["backup", path, "data/copy.sqlite"]).status, 0);
 assert.equal(run(["export", path, "data/out.json"]).status, 0);
 assert.notEqual(run(["export", path, "data/out.json"]).status, 0, "never overwrites");
+writeFileSync("data/in.csv", "email,coins\nann@example.com,5\n");
+assert.match(run(["import", "data/copy.sqlite", "data/in.csv", "--table", "players", "--key", "email"]).out, /^Imported: 1 added/);
+assert.match(run(["export", "data/copy.sqlite"]).out, /"coins": 5/);
 const key = { CUBBYDB_KEY: "correct horse battery" };
 assert.match(run(["import", "data/secret.sqlite", "data/out.json", "--dry-run"], key).out, /^Would import: 1 added/);
 assert.match(run(["import", "data/secret.sqlite", "data/out.json"], key).out, /^Imported: 1 added/);

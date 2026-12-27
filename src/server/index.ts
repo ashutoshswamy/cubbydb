@@ -16,7 +16,7 @@ import { checkName } from "../core/path.js";
 import { isRemoteUrl, Remote } from "../core/remote.js";
 import type { Step } from "../core/steps.js";
 import { encode } from "../core/value.js";
-import { parseExact, roundedMessage } from "./json.js";
+import { parseExact, roundedMessage } from "../core/json.js";
 
 const HOST = "127.0.0.1";
 const DEFAULT_PORT = 5111;

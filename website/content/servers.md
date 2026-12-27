@@ -38,7 +38,7 @@ Two things differ from a file: `transaction` takes an async callback, and `backu
 
 ```js
 await db.transaction(async (tx) => {
-  await tx.add("ann.balance", -50);
+  await tx.sub("ann.balance", 50);
   await tx.add("bo.balance", 50);
 });
 ```

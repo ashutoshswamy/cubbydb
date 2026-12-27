@@ -1,13 +1,13 @@
 import type { Dialect } from "./engine.js";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const TYPES = {
-  sqlite: { name: "TEXT", key: "TEXT", text: "TEXT", int: "INTEGER", end: "" },
+  sqlite: { name: "TEXT", key: "TEXT", text: "TEXT", int: "INTEGER", real: "REAL", end: "" },
   // "C" sorts by bytes, as SQLite does.
-  postgres: { name: 'TEXT COLLATE "C"', key: 'TEXT COLLATE "C"', text: "TEXT", int: "BIGINT", end: "" },
+  postgres: { name: 'TEXT COLLATE "C"', key: 'TEXT COLLATE "C"', text: "TEXT", int: "BIGINT", real: "DOUBLE PRECISION", end: "" },
   // Text columns would treat "a" and "a " as the same key, and byte order must match SQLite.
-  mysql: { name: "VARBINARY(512)", key: "VARBINARY(2048)", text: "LONGTEXT", int: "BIGINT", end: "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" },
+  mysql: { name: "VARBINARY(512)", key: "VARBINARY(2048)", text: "LONGTEXT", int: "BIGINT", real: "DOUBLE", end: "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" },
 };
 
 /** Everything added to the original three tables. */
@@ -45,10 +45,41 @@ function additions(dialect: Dialect): string[] {
   ];
 }
 
+/** The fields a table is indexed by, and the value of each such field in each entry. */
+function indexTables(dialect: Dialect): string[] {
+  const { name, key, int, real, end } = TYPES[dialect];
+  return [
+    `CREATE TABLE IF NOT EXISTS cubby_indexes (
+      id ${int} PRIMARY KEY,
+      tbl ${name} NOT NULL,
+      field ${name} NOT NULL,
+      UNIQUE (tbl, field),
+      FOREIGN KEY (tbl) REFERENCES cubby_tables(name) ON UPDATE CASCADE ON DELETE CASCADE
+    ) ${end}`,
+    // One of num and str is set.
+    `CREATE TABLE IF NOT EXISTS cubby_index_rows (
+      tbl ${name} NOT NULL,
+      "key" ${key} NOT NULL,
+      idx ${int} NOT NULL,
+      num ${real},
+      str ${name},
+      PRIMARY KEY (tbl, "key", idx),
+      ${dialect === "mysql" ? 'INDEX cubby_index_num (idx, num, "key"), INDEX cubby_index_str (idx, str),' : ""}
+      FOREIGN KEY (tbl, "key") REFERENCES cubby_entries(tbl, "key") ON UPDATE CASCADE ON DELETE CASCADE,
+      FOREIGN KEY (idx) REFERENCES cubby_indexes(id) ON DELETE CASCADE
+    ) ${dialect === "sqlite" ? "WITHOUT ROWID" : end}`,
+    ...(dialect === "mysql" ? [] : [
+      'CREATE INDEX IF NOT EXISTS cubby_index_num ON cubby_index_rows (idx, num, "key")',
+      "CREATE INDEX IF NOT EXISTS cubby_index_str ON cubby_index_rows (idx, str)",
+    ]),
+  ];
+}
+
 /** The statements that take a database from `from` to the current version. */
 export function migrations(dialect: Dialect, from: number): string[] {
   const { name, key, text, int, end } = TYPES[dialect];
-  if (from === 2) return [`ALTER TABLE cubby_history ADD COLUMN expires_at ${int}`];
+  if (from === 3) return indexTables(dialect);
+  if (from === 2) return [`ALTER TABLE cubby_history ADD COLUMN expires_at ${int}`, ...indexTables(dialect)];
   const statements: string[] = [];
   if (from < 1) {
     statements.push(
@@ -77,6 +108,6 @@ export function migrations(dialect: Dialect, from: number): string[] {
       "CREATE INDEX IF NOT EXISTS cubby_entries_version ON cubby_entries (version)",
     );
   }
-  statements.push(...additions(dialect));
+  statements.push(...additions(dialect), ...indexTables(dialect));
   return statements;
 }

@@ -6,20 +6,30 @@
 | `set(path, value)` | Creates or replaces; creates missing parent objects |
 | `delete(path)` | Removes a key or one field; returns whether it existed |
 | `has(path)` | True even when the stored value is `null` |
-| `add(path, number)` | Adds, starting from 0; returns the new total |
+| `update(path, fn)` | Changes a value with a function of the current one; returns the new value |
+| `add(path, number)`, `sub(path, number)` | Adds or subtracts, starting from 0; returns the new total |
 | `push(path, value)` | Appends, starting from an empty list; returns the new list |
 | `pull(path, value)` | Removes every equal list item; returns the new list |
-| `list({ prefix, limit, cursor, where })` | Returns `{ entries, cursor }` in key order, 100 at a time by default |
+| `list({ prefix, limit, cursor, where, sort, desc })` | Returns `{ entries, cursor }`, in key order unless sorted, 100 at a time by default |
+| `count({ prefix, where })` | Counts entries |
+| `index(field)`, `dropIndex(field)` | Makes filters and sorting on a field fast, or stops that |
+| `watch(path, fn)`, `watch(fn)` | Calls back when a value, or anything in the table, changes; returns a function that stops it |
 | `expire(key, ms)`, `ttl(key)` | Makes a key disappear later, or tells how long it has left |
 | `history(key)` | Earlier values, newest first |
 | `undo(key)`, `restore(key, version)` | Brings an earlier value back, even after `delete` |
 | `clearHistory(key)` | Forgets the earlier values |
+| `clear()` | Removes every key; returns how many there were |
+| `cache(key, ttl, fn)` | Returns the saved value, or makes and saves one |
+| `limit(key, { max, per })` | Counts one use; returns `{ allowed, remaining, resetIn }` |
 | `table(name)` | The same methods on a separate table |
+| `tables()`, `dropTable(name)` | Lists the tables with their sizes, or removes one for good |
 | `transaction(fn)` | Saves every change, or none |
 | `export()`, `import(data)` | Everything as plain data, and back |
 | `backup(path)` | Copies the file, even while it is in use |
 | `sync(remote)` | Exchanges changes with a Postgres or MySQL database |
 | `close()` | Releases the file or connections |
+
+`set` takes `{ ttl, history }` and `delete` takes `{ history }` as a last argument. `history: false` does not keep the value that is replaced.
 
 All of them return promises except `table()`. In TypeScript, name the type you expect: `await db.get<number>("ann.balance")`.
 
@@ -45,7 +55,7 @@ All of them return promises except `table()`. In TypeScript, name the type you e
 | `cubbydb studio [db]` | Opens Studio; without a name, it opens `./cubby.sqlite` |
 | `cubbydb backup <file> <new file>` | Copies a database, even while it is in use |
 | `cubbydb export <db> [file]` | Writes everything as JSON to a file, or to the screen |
-| `cubbydb import <db> <file>` | Adds data from a JSON export or a quick.db file |
+| `cubbydb import <db> <file>` | Adds data from JSON, CSV, or a quick.db, Enmap or Keyv file |
 | `cubbydb sync <file> <url>` | Exchanges changes between a local file and a server |
 | `cubbydb user add <db> <name>` | Adds a Studio account, or changes its password or role |
 | `cubbydb user remove <db> <name>` | Removes a Studio account |
@@ -59,6 +69,8 @@ All of them return promises except `table()`. In TypeScript, name the type you e
 | `--public-url <url>` | Allow use through a reverse proxy; needs an [account](/docs/studio#accounts) | `studio` |
 | `--skip-existing` | Keep the current value of keys that already exist | `import` |
 | `--dry-run` | Only count what would change | `import` |
+| `--table <name>` | Table for JSON and CSV files (default `main`) | `import` |
+| `--key <field>` | Field or column that holds the key (default `id`) | `import` |
 | `--role <role>` | `viewer` or `editor` (default) | `user add` |
 
 | Environment variable | Meaning |

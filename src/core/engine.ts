@@ -3,8 +3,8 @@ import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { Cipher } from "./crypto.js";
 import { CubbyError } from "./errors.js";
-import { compileWhere, type Where } from "./filter.js";
-import { checkName, parsePath, readAt, removeAt, writeAt, type ParsedPath, type Path } from "./path.js";
+import { compileWhere, conditionsOf, type Conditions, type Where } from "./filter.js";
+import { checkName, fieldParts, parsePath, readAt, removeAt, writeAt, type ParsedPath, type Path } from "./path.js";
 import { run, select, type Param, type Step } from "./steps.js";
 import { encode } from "./value.js";
 
@@ -36,22 +36,53 @@ export interface Change {
   expiresAt: number | null;
   /** When the change was made. Default: now. */
   updatedAt?: number;
+  /** False keeps the value it replaces out of the history. */
+  history?: boolean;
 }
 
-export interface SetOptions {
+/** A change that has been saved. */
+export type StoredChange = Required<Omit<Change, "history">> & { version: number };
+
+export interface DeleteOptions {
+  /** False forgets the old value instead of keeping it for `undo()`. Default: true */
+  history?: boolean;
+}
+
+export interface SetOptions extends DeleteOptions {
   /** Milliseconds until the entry disappears. */
   ttl?: number;
 }
 
-export interface ListOptions {
+export interface CountOptions {
   /** Only keys starting with this. */
   prefix?: string;
+  /** Only entries whose fields match. */
+  where?: Where;
+}
+
+export interface LimitOptions {
+  /** How many are allowed in each period. */
+  max: number;
+  /** The length of the period in milliseconds. It starts with the first one. */
+  per: number;
+}
+
+export interface LimitResult {
+  allowed: boolean;
+  remaining: number;
+  /** Milliseconds until the count starts again. */
+  resetIn: number;
+}
+
+export interface ListOptions extends CountOptions {
   /** Entries per page. Default: 100 */
   limit?: number;
   /** The `cursor` returned by the previous page. */
   cursor?: string;
-  /** Only entries whose fields match. */
-  where?: Where;
+  /** Order by this field, or by the whole value with `true`. Entries without a number or text there are left out. */
+  sort?: string | true;
+  /** With `sort`: highest first. */
+  desc?: boolean;
 }
 
 export interface HistoryItem<T = unknown> {
@@ -97,6 +128,11 @@ export interface SearchOptions {
 }
 
 type Id = Pick<Row, "tbl" | "key">;
+/** A condition and its parameters. */
+type Sql = [string, ...Param[]];
+type Index = { id: number; tbl: string; field: string };
+/** What `sort` compares: a number, or text. */
+type SortKey = { by: number | string; key: string };
 
 const COLUMNS = (value = "value") =>
   `tbl, "key", ${value} AS value, version, created_at AS "createdAt", updated_at AS "updatedAt", expires_at AS "expiresAt"`;
@@ -124,6 +160,24 @@ function* batches<T extends object>(items: T[]): Generator<T[]> {
     size += length;
   }
   if (batch.length > 0) yield batch;
+}
+
+/** The conditions an index can answer. */
+const SIGNS: Partial<Record<keyof Conditions, string>> = { eq: "=", gt: ">", gte: ">=", lt: "<", lte: "<=" };
+/** Rows read at once when looking through a table. */
+const SCAN_ROWS = 500;
+
+/**
+ * Text and fixed values as an index stores them. UTF-16 in hex sorts in the same
+ * order as JavaScript compares. Long text is cut, so a match must be checked again.
+ */
+const indexText = (value: string | boolean | null) => (typeof value === "string" ? `s${Buffer.from(value.slice(0, 64), "utf16le").swap16().toString("hex")}` : String(value));
+
+/** Numbers come before text, and equal values are in key order. */
+function compareSort(a: SortKey, b: SortKey): number {
+  if (typeof a.by !== typeof b.by) return typeof a.by === "number" ? -1 : 1;
+  if (a.by !== b.by) return a.by < b.by ? -1 : 1;
+  return Buffer.compare(Buffer.from(a.key), Buffer.from(b.key));
 }
 
 /** Characters of JSON per entry in a list: enough for Studio to show the first fields. */
@@ -245,10 +299,12 @@ export class Engine {
     for (const tbl of new Set([...last.values()].filter(({ value }) => value !== null).map(({ tbl }) => tbl))) {
       if (!(yield* this.hasTable(tbl))) yield* run("INSERT INTO cubby_tables (name, created_at) VALUES (?, ?)", tbl, Date.now());
     }
-    for (const batch of batches([...last.values()])) yield* this.#writeBatch(batch);
+    // Asked every time, because another process may have added one.
+    const indexes = yield* this.#indexes();
+    for (const batch of batches([...last.values()])) yield* this.#writeBatch(batch, indexes);
   }
 
-  *#writeBatch(batch: Change[]): Step<void> {
+  *#writeBatch(batch: Change[], indexes: Index[]): Step<void> {
     const now = Date.now();
     // Raw rows: history keeps the encrypted text as it is.
     const old = new Map(
@@ -273,7 +329,7 @@ export class Engine {
     if (old.size > 0) {
       yield* this.#record(changes.flatMap((change) => {
         const before = old.get(idText(change));
-        return before && !this.#onlyExpiry(before, change) ? [before] : [];
+        return before && change.history !== false && !this.#onlyExpiry(before, change) ? [before] : [];
       }), now);
       yield* run(`DELETE FROM cubby_entries WHERE ${matchIds(changes)}`, ...idParams(changes));
     }
@@ -286,6 +342,7 @@ export class Engine {
         `INSERT INTO cubby_entries (tbl, "key", value, version, created_at, updated_at, expires_at) VALUES ${placeholders(entries.length / 7, 7)}`,
         ...entries,
       );
+      yield* this.#addToIndexes(changes.flatMap(({ tbl, key, value }) => (value === null ? [] : [{ tbl, key, value }])), indexes);
     }
   }
 
@@ -319,6 +376,65 @@ export class Engine {
     }
   }
 
+  // Indexes. Deleting or renaming entries reaches their index rows through foreign keys.
+
+  *#indexes(): Step<Index[]> {
+    return this.#cipher ? [] : yield* select<Index>("SELECT id, tbl, field FROM cubby_indexes");
+  }
+
+  *#addToIndexes(rows: Pick<Row, "tbl" | "key" | "value">[], indexes: Index[]): Step<void> {
+    const found = rows.flatMap(({ tbl, key, value }) => {
+      const mine = indexes.filter((index) => index.tbl === tbl);
+      if (mine.length === 0) return [];
+      const root: unknown = JSON.parse(value);
+      return mine.flatMap(({ id, field }) => {
+        const item = readAt(root, fieldParts(field));
+        if (item === undefined || (typeof item === "object" && item !== null)) return [];
+        return [{ row: [tbl, key, id, ...(typeof item === "number" ? [item, null] : [null, indexText(item as string | boolean | null)])] as Param[] }];
+      });
+    });
+    for (const batch of batches(found)) {
+      yield* run(`INSERT INTO cubby_index_rows (tbl, "key", idx, num, str) VALUES ${placeholders(batch.length, 5)}`, ...batch.flatMap(({ row }) => row));
+    }
+  }
+
+  /** Makes filters and sorting on one field fast. Does nothing if the index exists. */
+  *index(tbl: string, field: string): Step<void> {
+    if (this.#cipher) throw new CubbyError("INVALID_VALUE", "An encrypted database cannot have indexes: they would store the field unencrypted.");
+    fieldParts(field);
+    if ((yield* this.#indexes()).some((index) => index.tbl === tbl && index.field === field)) return;
+    if (!(yield* this.hasTable(tbl))) yield* this.createTable(tbl);
+    const index = { id: yield* this.#nextVersions(1), tbl, field };
+    yield* run("INSERT INTO cubby_indexes (id, tbl, field) VALUES (?, ?, ?)", index.id, tbl, field);
+    let cursor: string | undefined;
+    do {
+      const page = yield* this.#scan(tbl, { limit: SCAN_ROWS, cursor });
+      yield* this.#addToIndexes(page.entries, [index]);
+      cursor = page.cursor;
+    } while (cursor !== undefined);
+  }
+
+  *dropIndex(tbl: string, field: string): Step<boolean> {
+    return (yield* run("DELETE FROM cubby_indexes WHERE tbl = ? AND field = ?", tbl, field)) > 0;
+  }
+
+  /** Conditions that use an index to skip rows. They may let too many through, never too few. */
+  *#narrow(tbl: string, where: Where | undefined): Step<Sql[]> {
+    if (!where) return [];
+    const indexes = (yield* this.#indexes()).filter((index) => index.tbl === tbl);
+    if (indexes.length === 0) return [];
+    return conditionsOf(where).flatMap(({ field, name, wanted }): Sql[] => {
+      const index = indexes.find((other) => other.field === field);
+      const sign = SIGNS[name];
+      if (!index || !sign) return [];
+      const inIndex = (test: string, value: Param): Sql[] => [[`"key" IN (SELECT "key" FROM cubby_index_rows WHERE idx = ? AND ${test})`, index.id, value]];
+      if (typeof wanted === "number") return Number.isFinite(wanted) ? inIndex(`num ${sign} ?`, wanted) : [];
+      if (typeof wanted === "string") return inIndex(`str ${sign === "=" ? sign : `${sign[0]}=`} ?`, indexText(wanted));
+      if (name === "eq" && (typeof wanted === "boolean" || wanted === null)) return inIndex("str = ?", indexText(wanted));
+      return [];
+    });
+  }
+
   // The public methods
 
   *get(tbl: string, path: Path): Step<unknown> {
@@ -331,28 +447,29 @@ export class Engine {
     const parsed = parsePath(path);
     // Checked first, so an error names what the caller passed.
     const text = encode(value, parsed.text, this.options.maxValueBytes);
+    const { history } = options;
     if (parsed.rest.length === 0) {
       const expiresAt = options.ttl === undefined ? null : expiry(options.ttl);
-      return yield* this.write([{ tbl, key: parsed.key, value: text, expiresAt }]);
+      return yield* this.write([{ tbl, key: parsed.key, value: text, expiresAt, history }]);
     }
     if (options.ttl !== undefined) {
       throw new CubbyError("INVALID_PATH", `Cannot expire "${parsed.text}": only a whole key can expire. Use expire("${parsed.key}", ms).`);
     }
-    yield* this.#update(tbl, parsed, () => JSON.parse(text));
+    yield* this.#update(tbl, parsed, () => JSON.parse(text), history);
   }
 
-  *delete(tbl: string, path: Path): Step<boolean> {
+  *delete(tbl: string, path: Path, { history }: DeleteOptions = {}): Step<boolean> {
     const parsed = parsePath(path);
     const { key, rest } = parsed;
     const row = yield* this.read(tbl, key);
     if (!row) return false;
     if (rest.length === 0) {
-      yield* this.write([{ tbl, key, value: null, expiresAt: null }]);
+      yield* this.write([{ tbl, key, value: null, expiresAt: null, history }]);
       return true;
     }
     const root: unknown = JSON.parse(row.value);
     if (!removeAt(root, rest)) return false;
-    yield* this.write([{ tbl, key, value: JSON.stringify(root), expiresAt: row.expiresAt }]);
+    yield* this.write([{ tbl, key, value: JSON.stringify(root), expiresAt: row.expiresAt, history }]);
     return true;
   }
 
@@ -367,6 +484,12 @@ export class Engine {
       }
       return current + amount;
     });
+  }
+
+  *sub(tbl: string, path: Path, amount: number): Step<number> {
+    // Checked here, because a minus sign would turn "5" into a number.
+    if (typeof amount !== "number") throw new CubbyError("INVALID_VALUE", `Cannot subtract from "${parsePath(path).text}": the amount must be a real number.`);
+    return yield* this.add(tbl, path, -amount);
   }
 
   *push(tbl: string, path: Path, value: unknown): Step<unknown[]> {
@@ -386,13 +509,43 @@ export class Engine {
     return kept;
   }
 
-  *#update<T>(tbl: string, parsed: ParsedPath, change: (current: unknown) => T): Step<T> {
+  *#update<T>(tbl: string, parsed: ParsedPath, change: (current: unknown) => T, history?: boolean): Step<T> {
     const row = yield* this.read(tbl, parsed.key);
     const root: unknown = row && JSON.parse(row.value);
     const next = change(readAt(root, parsed.rest));
     const value = encode(writeAt(root, parsed, next), parsed.key, this.options.maxValueBytes);
-    yield* this.write([{ tbl, key: parsed.key, value, expiresAt: row?.expiresAt ?? null }]);
+    yield* this.write([{ tbl, key: parsed.key, value, expiresAt: row?.expiresAt ?? null, history }]);
     return next;
+  }
+
+  *update(tbl: string, path: Path, change: (current: unknown) => unknown): Step<unknown> {
+    return yield* this.#update(tbl, parsePath(path), change);
+  }
+
+  *clear(tbl: string): Step<number> {
+    for (let removed = 0; ; ) {
+      const rows = yield* select<{ key: string }>(`SELECT "key" FROM cubby_entries WHERE tbl = ? LIMIT ${BATCH_ROWS}`, tbl);
+      if (rows.length === 0) return removed;
+      yield* this.write(rows.map(({ key }) => ({ tbl, key, value: null, expiresAt: null })));
+      removed += rows.length;
+    }
+  }
+
+  /** Counts one use of `key`, unless the current period is full. */
+  *limit(tbl: string, key: string, { max, per }: LimitOptions): Step<LimitResult> {
+    checkName(key, "Key");
+    if (!Number.isSafeInteger(max) || max < 1) throw new CubbyError("INVALID_VALUE", "limit() needs a max that is a whole number from 1 up.");
+    const end = expiry(per);
+    const row = yield* this.read(tbl, key);
+    const used: unknown = row ? JSON.parse(row.value) : 0;
+    // Never count on top of the caller's own data.
+    if (typeof used !== "number" || (row && row.expiresAt === null)) {
+      throw new CubbyError("TYPE_MISMATCH", `Cannot limit "${key}": that key holds other data. Use a table of its own, such as db.table("limits").`);
+    }
+    const expiresAt = row?.expiresAt ?? end;
+    const allowed = used < max;
+    if (allowed) yield* this.write([{ tbl, key, value: String(used + 1), expiresAt, history: false }]);
+    return { allowed, remaining: Math.max(0, max - used - 1), resetIn: Math.max(0, expiresAt - Date.now()) };
   }
 
   *expire(tbl: string, key: string, ttl: number | null): Step<boolean> {
@@ -411,44 +564,118 @@ export class Engine {
   }
 
   *list(tbl: string, options: ListOptions = {}): Step<{ entries: { key: string; value: unknown }[]; cursor: string | undefined }> {
-    const { limit = 100, where, prefix, cursor } = options;
+    const { limit = 100, where, prefix, cursor, sort, desc = false } = options;
     if (!Number.isSafeInteger(limit) || limit < 1) {
       throw new CubbyError("INVALID_VALUE", "list() needs a limit that is a whole number from 1 up.");
     }
     const test = where && compileWhere(where);
-    const page = yield* this.#scan(tbl, { limit, prefix, cursor, test: test && ((row) => test(JSON.parse(row.value))) });
+    const narrow = yield* this.#narrow(tbl, where);
+    if (sort !== undefined) return yield* this.#sorted(tbl, { sort, desc, limit, prefix, cursor, test, narrow });
+    if (desc) throw new CubbyError("INVALID_VALUE", "desc needs a field to sort by, such as sort: \"balance\".");
+    const page = yield* this.#scan(tbl, { limit, prefix, cursor, narrow, tryFirst: where && !conditionsOf(where).some(({ name }) => name === "eq"), test: test && ((row) => test(JSON.parse(row.value))) });
     return { entries: page.entries.map(({ key, value }) => ({ key, value: JSON.parse(value) as unknown })), cursor: page.cursor };
+  }
+
+  *count(tbl: string, { prefix, where }: CountOptions = {}): Step<number> {
+    if (!where) {
+      const range = prefixRange(prefix);
+      const [row] = yield* select<{ n: number }>(`SELECT count(*) AS n FROM cubby_entries WHERE tbl = ? AND ${ALIVE}${range ? ` AND ${range[0]}` : ""}`, tbl, Date.now(), ...((range?.slice(1) ?? []) as Param[]));
+      return row!.n;
+    }
+    const test = compileWhere(where);
+    const narrow = yield* this.#narrow(tbl, where);
+    let n = 0;
+    let cursor: string | undefined;
+    do {
+      const page = yield* this.#scan(tbl, { limit: SCAN_ROWS, prefix, cursor, narrow, test: (row) => test(JSON.parse(row.value)) });
+      n += page.entries.length;
+      cursor = page.cursor;
+    } while (cursor !== undefined);
+    return n;
+  }
+
+  /** One page ordered by a field. Reads the whole table, unless the field has an index and holds only numbers. */
+  *#sorted(
+    tbl: string,
+    options: { sort: string | true; desc: boolean; limit: number; prefix: string | undefined; cursor: string | undefined; test: ((value: unknown) => boolean) | undefined; narrow: Sql[] },
+  ): Step<{ entries: { key: string; value: unknown }[]; cursor: string | undefined }> {
+    const { sort, desc, limit, prefix, test, narrow } = options;
+    const parts = sort === true ? [] : fieldParts(sort);
+    const after = options.cursor === undefined ? undefined : readSortCursor(options.cursor);
+    const compare = (a: SortKey, b: SortKey) => (desc ? compareSort(b, a) : compareSort(a, b));
+    const found: (SortKey & { value: unknown })[] = [];
+    const add = (row: Row) => {
+      const value: unknown = JSON.parse(row.value);
+      const by = readAt(value, parts);
+      if ((typeof by !== "number" && typeof by !== "string") || (test && !test(value))) return;
+      const item = { by, key: row.key, value };
+      if (!after || compare(item, after) > 0) found.push(item);
+    };
+    const finish = () => {
+      const page = found.sort(compare).slice(0, limit);
+      const last = page.at(-1);
+      return { entries: page.map(({ key, value }) => ({ key, value })), cursor: last && found.length > limit ? JSON.stringify([last.by, last.key]) : undefined };
+    };
+
+    const index = (yield* this.#indexes()).find((other) => other.tbl === tbl && other.field === sort);
+    const hasText = index && (yield* select("SELECT idx FROM cubby_index_rows WHERE idx = ? AND str >= 's' AND str < 't' LIMIT 1", index.id)).length > 0;
+    if (index && !hasText && typeof after?.by !== "string") {
+      const [sign, order] = desc ? ["<", "DESC"] : [">", "ASC"];
+      const size = Math.max(test ? SCAN_ROWS : 0, limit + 1);
+      let from: { num: number; key: string } | undefined = after && { num: after.by as number, key: after.key };
+      for (;;) {
+        const conditions: Sql[] = [["idx = ? AND num IS NOT NULL", index.id], ...narrow];
+        if (from) conditions.push([`(num ${sign} ? OR (num = ? AND "key" ${sign} ?))`, from.num, from.num, from.key]);
+        const range = prefixRange(prefix);
+        if (range) conditions.push(range);
+        const ids = yield* select<{ key: string; num: number }>(
+          `SELECT "key", num FROM cubby_index_rows WHERE ${conditions.map(([sql]) => sql).join(" AND ")} ORDER BY num ${order}, "key" ${order} LIMIT ${size}`,
+          ...conditions.flatMap(([, ...params]) => params as Param[]),
+        );
+        // Leaves out entries that have expired but are not deleted yet.
+        for (const row of (yield* this.find(ids.map(({ key }) => ({ tbl, key })))).values()) add(row);
+        if (found.length > limit || ids.length < size) return finish();
+        from = ids.at(-1)!;
+      }
+    }
+
+    let cursor: string | undefined;
+    do {
+      const page = yield* this.#scan(tbl, { limit: SCAN_ROWS, prefix, cursor, narrow });
+      page.entries.forEach(add);
+      // Keep only what can still be on this page.
+      if (found.length > limit + 10_000) found.sort(compare).length = limit + 1;
+      cursor = page.cursor;
+    } while (cursor !== undefined);
+    return finish();
   }
 
   /**
    * One page in key order. `test` runs here rather than in SQL, because the
    * database cannot look inside encrypted values.
-   * ponytail: a filter reads rows until the page is full; add SQL JSON filters if tables outgrow that.
+   * A filter reads rows until the page is full, unless an index narrows it down.
+   * With `tryFirst`, that starts after one batch: an index is slower than reading if most rows match.
    */
   *#scan(
     tbl: string,
-    options: { limit: number; prefix?: string | undefined; cursor?: string | undefined; like?: [string, ...Param[]] | undefined; test?: ((row: Row) => boolean) | undefined; previews?: boolean },
+    options: { limit: number; prefix?: string | undefined; cursor?: string | undefined; narrow?: Sql[]; tryFirst?: boolean | undefined; test?: ((row: Row) => boolean) | undefined; previews?: boolean },
   ): Step<{ entries: Row[]; cursor: string | undefined }> {
-    const { limit, prefix, like, test, previews } = options;
+    const { limit, prefix, narrow = [], tryFirst = false, test, previews } = options;
     let { cursor } = options;
     const entries: Row[] = [];
-    const size = test ? Math.max(500, limit + 1) : limit + 1;
+    const size = test ? Math.max(SCAN_ROWS, limit + 1) : limit + 1;
     const value = previews && !test && !this.#cipher ? `substr(value, 1, ${PREVIEW_LENGTH})` : "value";
-    for (;;) {
+    for (let first = true; ; first = false) {
       const conditions = ["tbl = ?", ALIVE];
       const params: Param[] = [tbl, Date.now()];
       if (cursor !== undefined) {
         conditions.push('"key" > ?');
         params.push(cursor);
       }
-      if (prefix) {
-        // U+10FFFF sorts after every real character, so this is a pure index range.
-        conditions.push('"key" >= ? AND "key" < ?');
-        params.push(prefix, `${prefix}\u{10FFFF}\u{10FFFF}`);
-      }
-      if (like) {
-        conditions.push(like[0]);
-        params.push(...(like.slice(1) as Param[]));
+      const range = prefixRange(prefix);
+      for (const [sql, ...values] of [...(range ? [range] : []), ...(first && tryFirst ? [] : narrow)]) {
+        conditions.push(sql);
+        params.push(...values);
       }
       const rows = yield* select<Row>(`SELECT ${COLUMNS(value)} FROM cubby_entries WHERE ${conditions.join(" AND ")} ORDER BY "key" LIMIT ${size}`, ...params);
       for (const raw of rows) {
@@ -542,7 +769,7 @@ export class Engine {
 
   *search(tbl: string, { q = "", inValues = false, where, limit, cursor }: SearchOptions) {
     const matches = where && compileWhere(where);
-    let like: [string, ...Param[]] | undefined;
+    const narrow = yield* this.#narrow(tbl, where);
     let find: ((row: Row) => boolean) | undefined;
     if (q && inValues && this.#cipher) {
       const text = q.toLowerCase();
@@ -551,10 +778,10 @@ export class Engine {
       const pattern = `%${q.replace(/[!%_]/g, "!$&")}%`;
       const key = this.dialect === "mysql" ? 'CONVERT("key" USING utf8mb4)' : '"key"';
       const test = (column: string) => `LOWER(${column}) LIKE LOWER(?) ESCAPE '!'`;
-      like = inValues ? [`(${test(key)} OR ${test("value")})`, pattern, pattern] : [test(key), pattern];
+      narrow.push(inValues ? [`(${test(key)} OR ${test("value")})`, pattern, pattern] : [test(key), pattern]);
     }
     const test = (find || matches) && ((row: Row) => (!find || find(row)) && (!matches || matches(JSON.parse(row.value))));
-    const page = yield* this.#scan(tbl, { limit, cursor, like, test, previews: true });
+    const page = yield* this.#scan(tbl, { limit, cursor, narrow, test, previews: true });
     return {
       entries: page.entries.map(({ key, value, updatedAt, expiresAt }) => ({ key, preview: value.slice(0, PREVIEW_LENGTH), type: typeOf(value), updatedAt, expiresAt })),
       cursor: page.cursor,
@@ -598,21 +825,21 @@ export class Engine {
   }
 
   /** Everything that changed after `since`, and the version this describes. */
-  *changes(since: number): Step<{ version: number; changes: Map<string, Required<Change>> }> {
+  *changes(since: number): Step<{ version: number; changes: Map<string, StoredChange> }> {
     const version = yield* this.version();
     const rows = yield* select<Row>(`SELECT ${COLUMNS()} FROM cubby_entries WHERE version > ? AND ${ALIVE}`, since, Date.now());
-    const deletions = yield* select<Id & { updatedAt: number }>('SELECT tbl, "key", deleted_at AS "updatedAt" FROM cubby_deletions WHERE version > ?', since);
-    const changes = new Map<string, Required<Change>>();
+    const deletions = yield* select<Id & { updatedAt: number; version: number }>('SELECT tbl, "key", version, deleted_at AS "updatedAt" FROM cubby_deletions WHERE version > ?', since);
+    const changes = new Map<string, StoredChange>();
     for (const row of rows) changes.set(idText(row), this.#open(row));
     for (const row of deletions) changes.set(idText(row), { ...row, value: null, expiresAt: null });
     return { version, changes };
   }
 
   /** Writes changes from the other side of a sync, leaving out those already here. Returns how many were new. */
-  *receive(changes: Required<Change>[], unlessChangedAfter = Infinity): Step<number> {
+  *receive(changes: StoredChange[], unlessChangedAfter = Infinity): Step<number> {
     const found = yield* this.find(changes);
     // Only a local write made during the sync can be newer; the next sync sends it.
-    const busy = unlessChangedAfter === Infinity ? new Map<string, Required<Change>>() : (yield* this.changes(unlessChangedAfter)).changes;
+    const busy = unlessChangedAfter === Infinity ? new Map<string, StoredChange>() : (yield* this.changes(unlessChangedAfter)).changes;
     const fresh = changes.filter((change) => {
       const row = found.get(idText(change));
       // A key that expired during the sync is not newer: it is dated by its last write.
@@ -649,6 +876,21 @@ function expiry(ttl: number): number {
     throw new CubbyError("INVALID_VALUE", "A ttl must be a positive number of milliseconds.");
   }
   return Date.now() + Math.ceil(ttl);
+}
+
+/** U+10FFFF sorts after every real character, so this is a pure index range. */
+function prefixRange(prefix: string | undefined): Sql | undefined {
+  return prefix ? ['"key" >= ? AND "key" < ?', prefix, `${prefix}\u{10FFFF}\u{10FFFF}`] : undefined;
+}
+
+function readSortCursor(cursor: string): SortKey {
+  try {
+    const [by, key] = JSON.parse(cursor) as unknown[];
+    if ((typeof by === "number" || typeof by === "string") && typeof key === "string") return { by, key };
+  } catch {
+    // Reported below.
+  }
+  throw new CubbyError("INVALID_VALUE", "This cursor is not from a sorted list. Pass the cursor of the previous page, with the same sort.");
 }
 
 function asList(value: unknown, path: string, action: string): unknown[] {

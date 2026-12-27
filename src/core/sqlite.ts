@@ -76,9 +76,10 @@ export class Sqlite {
       try {
         return fn();
       } catch (error) {
-        const { errcode, message } = error as { errcode?: number; message: string };
-        if (errcode === undefined) throw error;
-        const primary = errcode & 0xff;
+        const { code, errcode, message } = error as { code?: string; errcode?: number; message: string };
+        if (code !== "ERR_SQLITE_ERROR") throw error;
+        // Deno leaves out the number for some calls.
+        const primary = errcode === undefined ? (message === "database is locked" ? SQLITE_BUSY : 0) : errcode & 0xff;
         if (primary !== SQLITE_BUSY && primary !== SQLITE_LOCKED) {
           throw new CubbyError("DATABASE_ERROR", `SQLite failed: ${message}`, { cause: error });
         }
