@@ -14,6 +14,22 @@ const db = new RemoteDB({ url: process.env.DATABASE_URL });
 await db.add("visits", 1);
 ```
 
+## MySQL logins
+
+MySQL 8 may refuse to log in with an error that mentions `caching_sha2_password` or `allowPublicKeyRetrieval`. The connection is not encrypted, and `mysql2` will not send your password that way.
+
+Turn on TLS by adding `ssl={}` to the address. This checks the server's certificate, so it must come from a public authority.
+
+```sh
+export DATABASE_URL='mysql://user:password@db.example.com/app?ssl={}'
+```
+
+If the database runs on the same machine, you can allow the login without TLS instead. Do not do this over a network: someone in between could recover your password.
+
+```sh
+export DATABASE_URL='mysql://user:password@127.0.0.1/app?allowPublicKeyRetrieval=true'
+```
+
 ## What to expect
 
 It needs MySQL 8 or a current Postgres, and creates its tables (all named `cubby_…`) on first use. On serverless hosts, create it outside the handler and pass `connections: 1`.

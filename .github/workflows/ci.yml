@@ -21,7 +21,7 @@ jobs:
         options: --health-cmd "mysqladmin ping -ppw" --health-interval 5s --health-retries 20
     env:
       TEST_POSTGRES_URL: postgres://postgres:pw@127.0.0.1:5432/cubby
-      TEST_MYSQL_URL: mysql://root:pw@127.0.0.1:3306/cubby
+      TEST_MYSQL_URL: mysql://root:pw@127.0.0.1:3306/cubby?allowPublicKeyRetrieval=true
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
