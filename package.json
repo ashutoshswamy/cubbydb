@@ -1,6 +1,6 @@
 {
   "name": "cubbydb",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "A key-value database for Node.js: one local SQLite file, no native build, and a browser GUI.",
   "keywords": [
     "database",
