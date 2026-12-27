@@ -1,6 +1,6 @@
 import type { Dialect } from "./engine.js";
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const TYPES = {
   sqlite: { name: "TEXT", key: "TEXT", text: "TEXT", int: "INTEGER", end: "" },
@@ -10,7 +10,7 @@ const TYPES = {
   mysql: { name: "VARBINARY(512)", key: "VARBINARY(2048)", text: "LONGTEXT", int: "BIGINT", end: "ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" },
 };
 
-/** Everything version 2 added to the original three tables. */
+/** Everything added to the original three tables. */
 function additions(dialect: Dialect): string[] {
   const { name, key, text, int, end } = TYPES[dialect];
   const without = dialect === "sqlite" ? "WITHOUT ROWID" : end;
@@ -23,6 +23,7 @@ function additions(dialect: Dialect): string[] {
       value ${text} NOT NULL,
       saved_at ${int} NOT NULL,
       replaced_at ${int} NOT NULL,
+      expires_at ${int},
       PRIMARY KEY (tbl, "key", version),
       FOREIGN KEY (tbl) REFERENCES cubby_tables(name) ON UPDATE CASCADE ON DELETE CASCADE
     ) ${without}`,
@@ -47,6 +48,7 @@ function additions(dialect: Dialect): string[] {
 /** The statements that take a database from `from` to the current version. */
 export function migrations(dialect: Dialect, from: number): string[] {
   const { name, key, text, int, end } = TYPES[dialect];
+  if (from === 2) return [`ALTER TABLE cubby_history ADD COLUMN expires_at ${int}`];
   const statements: string[] = [];
   if (from < 1) {
     statements.push(

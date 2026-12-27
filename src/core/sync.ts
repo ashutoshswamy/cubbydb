@@ -22,7 +22,8 @@ export async function sync(local: Backend, remote: Backend): Promise<SyncResult>
   // A server restored from a backup is behind what we last saw, so compare everything again.
   if ((await remote.read(remote.engine.version())) < state.pulled) state.pushed = state.pulled = 0;
 
-  const mine = await local.snapshot(local.engine.changes(state.pushed));
+  // A write, because that is what turns expired keys into deletions.
+  const mine = await local.write(local.engine.changes(state.pushed));
   const { pushed, pulls, version } = await remote.write(
     (function* () {
       const theirs = (yield* remote.engine.changes(state.pulled)).changes;

@@ -74,7 +74,9 @@ export function connectPostgres(url: string, connections: number): Driver {
         await fn(execute);
       }),
     async close() {
-      if (pool) await (await pool).end();
+      // If the driver could not be loaded, there is nothing to close.
+      const opened = await pool?.catch(() => undefined);
+      await opened?.end();
     },
   };
   return driver;

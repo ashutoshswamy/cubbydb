@@ -110,6 +110,23 @@ describe.each(targets)("on %s", (_name, url, options) => {
     expect(await db.restore("k", 1)).toBe(false);
   });
 
+  test("changing only the expiry keeps the history, and undo brings the expiry back", async () => {
+    await db.set("k", "old");
+    await db.set("k", "new");
+    for (let i = 0; i < 12; i++) await db.expire("k", 60_000 + i);
+    expect((await db.history("k")).map(({ value }) => value)).toEqual(["old"]);
+    await db.delete("k");
+    expect(await db.undo("k")).toBe(true);
+    expect(await db.get("k")).toBe("new");
+    expect(await db.ttl("k")).toBeGreaterThan(50_000);
+
+    await db.set("short", 1, { ttl: 200 });
+    await db.delete("short");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(await db.undo("short")).toBe(false);
+    expect(await db.has("short")).toBe(false);
+  });
+
   test("filters", async () => {
     await db.import({
       format: "cubbydb",
@@ -234,6 +251,63 @@ describe.each(remotes)("%s only", (_name, url) => {
     })).rejects.toBe(oops);
     expect(await b.get("alice")).toBe(-50);
     await expect(leaked!.get("alice")).rejects.toEqual(code("CLOSED"));
+  });
+
+  test("calls still waiting when a transaction fails are not saved", async () => {
+    await a.set("text", "hello");
+    await expect(
+      a.transaction((tx) => Promise.all([tx.add("text", 1), tx.set("leaked", 1), tx.table("t").set("leaked", 2)])),
+    ).rejects.toEqual(code("TYPE_MISMATCH"));
+    // The same, for a call nobody waits for.
+    await expect(a.transaction(async (tx) => {
+      void tx.set("leaked", 3);
+      throw new Error("oops");
+    })).rejects.toThrow("oops");
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect((await b.export()).tables).toEqual([{ name: "main", entries: [{ key: "text", value: "hello" }] }]);
+
+    await a.transaction(async (tx) => {
+      void tx.set("late", 1);
+    });
+    expect(await b.get("late")).toBe(1);
+  });
+
+  test("sync passes on keys that expired in between", async () => {
+    const [one, two] = [new CubbyDB({ path: tempFile() }), new CubbyDB({ path: tempFile() })];
+    for (const key of ["here", "there", "kept"]) await one.set(key, "forever");
+    await one.sync(a);
+    await two.sync(b);
+    await one.set("here", "brief", { ttl: 50 });
+    await one.set("kept", "brief", { ttl: 50 });
+    await a.set("there", "brief", { ttl: 50 });
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    // Changed after the write that expired, so this one wins.
+    await two.set("kept", "newer");
+    await two.sync(b);
+    await one.sync(a);
+    await two.sync(b);
+    for (const db of [one, two, a]) expect((await db.list()).entries).toEqual([{ key: "kept", value: "newer" }]);
+    expect([await one.sync(a), await two.sync(b)]).toEqual([{ pushed: 0, pulled: 0 }, { pushed: 0, pulled: 0 }]);
+    await one.close();
+    await two.close();
+  });
+
+  test("a database from before history kept expiries is upgraded", async () => {
+    await a.set("k", 1);
+    await a.set("k", 2);
+    const sql = ["ALTER TABLE cubby_history DROP COLUMN expires_at", "UPDATE cubby_meta SET value = '2' WHERE name = 'schema'"];
+    if (url.startsWith("mysql")) {
+      const pool = createPool(url);
+      for (const statement of sql) await pool.query(statement);
+      await pool.end();
+    } else {
+      const client = new pg.Client(url);
+      await client.connect();
+      for (const statement of sql) await client.query(statement);
+      await client.end();
+    }
+    expect(await b.undo("k")).toBe(true);
+    expect(await b.get("k")).toBe(1);
   });
 
   test("a held lock gives DATABASE_BUSY after about 5 seconds", async () => {

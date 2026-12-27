@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 import { CubbyDB, readQuickDb, RemoteDB } from "../../src/core/index.js";
 import { tempFile } from "../tmp.js";
 
@@ -25,6 +25,21 @@ test("a file from version 0.1 is upgraded and keeps its data", async () => {
   expect(await db.add("a.n", 1)).toBe(2);
   expect(await db.table("t").get("b")).toBe(2);
   expect(await db.history("a")).toMatchObject([{ version: 6, value: { n: 1 }, savedAt: 6 }]);
+  await db.close();
+});
+
+test("a file from before history kept expiries is upgraded", async () => {
+  const path = tempFile();
+  const old = new CubbyDB({ path });
+  await old.set("k", 1);
+  await old.set("k", 2);
+  await old.close();
+  const raw = new DatabaseSync(path);
+  raw.exec("ALTER TABLE cubby_history DROP COLUMN expires_at; PRAGMA user_version = 2");
+  raw.close();
+  const db = new CubbyDB({ path });
+  expect(await db.undo("k")).toBe(true);
+  expect(await db.get("k")).toBe(1);
   await db.close();
 });
 
@@ -111,5 +126,23 @@ test("a remote database reports a bad address and an unreachable server", async 
     expect(error).toEqual(code("DATABASE_ERROR"));
     expect(String(error)).not.toContain("hunter2");
     await db.close();
+  }
+});
+
+test("a missing driver is reported, and closing still works", async () => {
+  const missing = () => {
+    throw new Error("Cannot find package");
+  };
+  vi.doMock("pg", missing);
+  vi.doMock("mysql2/promise", missing);
+  try {
+    for (const [url, name] of [["postgres://127.0.0.1:1/x", "pg"], ["mysql://127.0.0.1:1/x", "mysql2"]] as const) {
+      const db = new RemoteDB({ url });
+      await expect(db.get("a")).rejects.toThrow(`npm i ${name}`);
+      await db.close();
+    }
+  } finally {
+    vi.doUnmock("pg");
+    vi.doUnmock("mysql2/promise");
   }
 });

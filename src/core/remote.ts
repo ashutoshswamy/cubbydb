@@ -67,13 +67,14 @@ export class Remote implements Backend {
       throw new CubbyError("NEWER_SCHEMA", `${this.location} was written by a newer CubbyDB. Run: npm i cubbydb@latest`);
     }
     if (this.#readOnly) {
-      if (version < SCHEMA_VERSION) throw new CubbyError("DATABASE_ERROR", `${this.location} has no CubbyDB data yet, so it cannot be opened read-only.`);
+      if (version < SCHEMA_VERSION) throw new CubbyError("DATABASE_ERROR", `${this.location} is empty or was made by an older CubbyDB, so it cannot be opened read-only. Open it once without read-only first.`);
       return runAsync(this.engine.unlock(false), execute);
     }
     if (version === SCHEMA_VERSION && !this.engine.hasSettings) return runAsync(this.engine.unlock(false), execute);
     await this.#driver.setup(async (inside) => {
-      if ((await runAsync(schemaVersion(dialect), inside)) < SCHEMA_VERSION) {
-        for (const sql of migrations(dialect, 0)) await inside({ sql, params: [] });
+      const from = await runAsync(schemaVersion(dialect), inside);
+      if (from < SCHEMA_VERSION) {
+        for (const sql of migrations(dialect, from)) await inside({ sql, params: [] });
         // Last, because MySQL cannot undo the statements above if one fails.
         await runAsync(this.engine.setMeta("schema", String(SCHEMA_VERSION)), inside);
       }

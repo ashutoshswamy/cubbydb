@@ -152,7 +152,13 @@ export class Engine {
   *begin(): Step<void> {
     // Locking the one counter row lets a single writer in at a time, as SQLite does.
     if (this.dialect !== "sqlite") yield* select("SELECT version FROM cubby_counter WHERE id = 1 FOR UPDATE");
-    yield* run("DELETE FROM cubby_entries WHERE expires_at <= ?", Date.now());
+    const now = Date.now();
+    if ((yield* select("SELECT tbl FROM cubby_entries WHERE expires_at <= ? LIMIT 1", now)).length === 0) return;
+    // Sync must hear about these too: the other side may hold an older value that never expires.
+    // Dated by the last write, so that a later change over there wins.
+    const version = yield* this.#nextVersions(1);
+    yield* run(`INSERT INTO cubby_deletions (tbl, "key", version, deleted_at) SELECT tbl, "key", ${version}, updated_at FROM cubby_entries WHERE expires_at <= ?`, now);
+    yield* run("DELETE FROM cubby_entries WHERE expires_at <= ?", now);
   }
 
   /** Whether opening may have to save a setting. */
@@ -265,7 +271,10 @@ export class Engine {
     }
 
     if (old.size > 0) {
-      yield* this.#record([...old.values()], now);
+      yield* this.#record(changes.flatMap((change) => {
+        const before = old.get(idText(change));
+        return before && !this.#onlyExpiry(before, change) ? [before] : [];
+      }), now);
       yield* run(`DELETE FROM cubby_entries WHERE ${matchIds(changes)}`, ...idParams(changes));
     }
     yield* run(`DELETE FROM cubby_deletions WHERE ${matchIds(changes)}`, ...idParams(changes));
@@ -280,12 +289,17 @@ export class Engine {
     }
   }
 
+  /** Such a change replaces no value, so it must not push real ones out of the history. */
+  #onlyExpiry(before: Row, change: Change): boolean {
+    return change.value !== null && before.expiresAt !== change.expiresAt && this.#open(before).value === change.value;
+  }
+
   *#record(rows: Row[], now: number): Step<void> {
     const keep = this.#history;
-    if (keep === 0) return;
+    if (keep === 0 || rows.length === 0) return;
     yield* run(
-      `INSERT INTO cubby_history (tbl, "key", version, value, saved_at, replaced_at) VALUES ${placeholders(rows.length, 6)}`,
-      ...rows.flatMap(({ tbl, key, version, value, updatedAt }) => [tbl, key, version, value, updatedAt, now]),
+      `INSERT INTO cubby_history (tbl, "key", version, value, saved_at, replaced_at, expires_at) VALUES ${placeholders(rows.length, 7)}`,
+      ...rows.flatMap(({ tbl, key, version, value, updatedAt, expiresAt }) => [tbl, key, version, value, updatedAt, now, expiresAt]),
     );
     const kept = yield* select<Id & { version: number }>(
       `SELECT tbl, "key", version FROM cubby_history WHERE ${matchIds(rows)} ORDER BY version DESC`,
@@ -462,13 +476,25 @@ export class Engine {
     });
   }
 
-  /** Brings back an earlier version, or the latest one. The value it replaces goes into history. */
+  /**
+   * Brings back an earlier version, or the latest one. The value it replaces goes into history.
+   * A deleted key gets back the expiry it had, and stays gone if that has passed.
+   */
   *restore(tbl: string, key: string, version?: number): Step<boolean> {
     const items = yield* this.history(tbl, key);
     const item = version === undefined ? items[0] : items.find((other) => other.version === version);
     if (!item) return false;
-    const row = yield* this.read(tbl, key);
-    yield* this.write([{ tbl, key, value: JSON.stringify(item.value), expiresAt: row?.expiresAt ?? null }]);
+    let last: { expiresAt: number | null } | undefined = yield* this.read(tbl, key);
+    if (!last) {
+      [last] = yield* select<{ expiresAt: number | null }>(
+        'SELECT expires_at AS "expiresAt" FROM cubby_history WHERE tbl = ? AND "key" = ? ORDER BY version DESC LIMIT 1',
+        tbl,
+        key,
+      );
+    }
+    const expiresAt = last?.expiresAt ?? null;
+    if (expiresAt !== null && expiresAt <= Date.now()) return false;
+    yield* this.write([{ tbl, key, value: JSON.stringify(item.value), expiresAt }]);
     return true;
   }
 
@@ -586,10 +612,11 @@ export class Engine {
   *receive(changes: Required<Change>[], unlessChangedAfter = Infinity): Step<number> {
     const found = yield* this.find(changes);
     // Only a local write made during the sync can be newer; the next sync sends it.
-    const busy = unlessChangedAfter === Infinity ? new Map<string, unknown>() : (yield* this.changes(unlessChangedAfter)).changes;
+    const busy = unlessChangedAfter === Infinity ? new Map<string, Required<Change>>() : (yield* this.changes(unlessChangedAfter)).changes;
     const fresh = changes.filter((change) => {
       const row = found.get(idText(change));
-      if (busy.has(idText(change))) return false;
+      // A key that expired during the sync is not newer: it is dated by its last write.
+      if ((busy.get(idText(change))?.updatedAt ?? -1) >= change.updatedAt) return false;
       if (change.value === null) return row !== undefined;
       return !(row && row.updatedAt === change.updatedAt && row.value === change.value && row.expiresAt === change.expiresAt);
     });

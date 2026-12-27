@@ -324,13 +324,23 @@ export class RemoteDB extends Database {
         let last: Promise<unknown> = Promise.resolve();
         const run = <R>(step: Step<R>): Promise<R> => {
           if (done) return Promise.reject(finished());
-          const result = last.then(() => runAsync(step, execute));
+          const result = last.then(() => {
+            if (done) throw finished();
+            return runAsync(step, execute);
+          });
           last = result.catch(() => {});
           return result;
         };
-        const result = await fn(new RemoteTransaction({ engine: this.#remote.engine, read: run, write: run }));
-        await last;
-        return result;
+        try {
+          const result = await fn(new RemoteTransaction({ engine: this.#remote.engine, read: run, write: run }));
+          // Calls the callback did not wait for still belong to the transaction.
+          await last;
+          return result;
+        } finally {
+          // Nothing may reach the connection after COMMIT or ROLLBACK: it would be saved on its own.
+          done = true;
+          await last;
+        }
       });
     } finally {
       done = true;
