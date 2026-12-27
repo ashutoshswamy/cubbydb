@@ -123,6 +123,7 @@ export function App() {
       if (next.tables.some(({ name }) => name === wanted)) return wanted;
       return (next.tables.find(({ name }) => name === "main") ?? next.tables[0])?.name ?? "";
     });
+    return next.tables;
   }, []);
 
   const start = useCallback(() => {
@@ -166,9 +167,20 @@ export function App() {
     }
   }
 
+  const latestList = useRef(loadList);
+  latestList.current = loadList;
+
   /** Reloads counts and rows, keeping as many rows as were on screen. */
-  const refresh = () =>
-    Promise.all([loadTables(), loadList(Math.min(1000, Math.max(100, page?.entries.length ?? 0)))]).catch(report);
+  async function refresh() {
+    try {
+      const tables = await loadTables();
+      // If the table is gone or something else was chosen meanwhile, the new list loads by itself.
+      if (latestList.current !== loadList || !tables.some(({ name }) => name === table)) return;
+      await loadList(Math.min(1000, Math.max(100, page?.entries.length ?? 0)));
+    } catch (error) {
+      report(error);
+    }
+  }
 
   /** Something changed in the database. An open edit is never touched; saving it handles conflicts. */
   async function onLiveUpdate() {

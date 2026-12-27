@@ -132,6 +132,32 @@ test("leaving unsaved changes asks first", async ({ studio, db }) => {
   expect(await db.get("user_1")).toEqual({ balance: 5 });
 });
 
+test("a live update does not ask for a table that was just renamed or deleted", async ({ studio, db }) => {
+  const dialog = studio.getByRole("dialog");
+  const tables = studio.getByRole("navigation");
+  await db.table("guilds").set("x", 1);
+  await tables.getByRole("button", { name: "guilds" }).click();
+  await expect(row(studio, "x")).toBeVisible();
+  // The live update overtakes the answer to the change that caused it.
+  await studio.route("**/api/tables/guilds", async (route) => {
+    const response = await route.fetch();
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await route.fulfill({ response });
+  });
+  await studio.getByRole("button", { name: "Table actions" }).click();
+  await studio.getByRole("button", { name: "Rename table" }).click();
+  await dialog.getByRole("textbox").fill("servers");
+  await studio.keyboard.press("Enter");
+  await expect(tables.getByRole("button", { name: "servers" })).toHaveAttribute("aria-current", "true");
+  await expect(row(studio, "x")).toBeVisible();
+
+  // Another program drops the open table.
+  const { engine, write } = Database.backendOf(db);
+  await write(engine.dropTable("servers"));
+  await expect(row(studio, "user_1")).toBeVisible();
+  await expect(studio.getByText("does not exist")).toHaveCount(0);
+});
+
 test("create, rename and delete a table", async ({ studio, db }) => {
   const dialog = studio.getByRole("dialog");
   const tables = studio.getByRole("navigation");
