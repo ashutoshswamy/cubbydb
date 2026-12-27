@@ -1,0 +1,6 @@
+{
+  "name": "cubbydb-serverless-example",
+  "private": true,
+  "type": "module",
+  "dependencies": { "cubbydb": "^0.1.0", "pg": "^8.0.0" }
+}

@@ -1,0 +1,9 @@
+node_modules/
+dist/
+test-results/
+playwright-report/
+*.tgz
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.DS_Store

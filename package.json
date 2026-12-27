@@ -1,0 +1,97 @@
+{
+  "name": "cubbydb",
+  "version": "0.1.0",
+  "description": "A key-value database for Node.js: one local SQLite file, no native build, and a browser GUI.",
+  "keywords": [
+    "database",
+    "key-value",
+    "sqlite",
+    "discord",
+    "bot",
+    "json",
+    "gui"
+  ],
+  "homepage": "https://cubbydb.ashutoshswamy.in",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ashutoshswamy/cubbydb.git"
+  },
+  "bugs": "https://github.com/ashutoshswamy/cubbydb/issues",
+  "license": "MIT",
+  "author": "Ashutosh Swamy",
+  "type": "module",
+  "engines": {
+    "node": ">=22.16"
+  },
+  "bin": {
+    "cubbydb": "dist/cli/index.js"
+  },
+  "main": "./dist/cjs/core/index.js",
+  "types": "./dist/core/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/core/index.d.ts",
+        "default": "./dist/core/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/core/index.d.ts",
+        "default": "./dist/cjs/core/index.js"
+      }
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "clean": "node -e \"fs.rmSync('dist',{recursive:true,force:true})\"",
+    "build:lib": "tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node -e \"fs.writeFileSync('dist/cjs/package.json','{\\\"type\\\":\\\"commonjs\\\"}');fs.chmodSync('dist/cli/index.js',0o755)\"",
+    "build:studio": "tsc -p studio && vite build studio",
+    "build": "npm run clean && npm run build:lib && npm run build:studio",
+    "test": "npm run build && vitest run",
+    "typecheck": "tsc --noEmit && tsc -p studio",
+    "test:browser": "npm run build && playwright test",
+    "bench": "npm run build:lib && node scripts/bench.mjs",
+    "prepublishOnly": "npm test && playwright test"
+  },
+  "devDependencies": {
+    "@codemirror/lang-json": "^6.0.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.5",
+    "@fontsource-variable/funnel-display": "^6.0.0",
+    "@fontsource-variable/funnel-sans": "^6.0.0",
+    "@fontsource-variable/geist-mono": "^6.0.0",
+    "@heroicons/react": "^2.2.0",
+    "@lezer/highlight": "^1.2.5",
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "codemirror": "^6.0.2",
+    "mysql2": "^3.27.0",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-icons": "^5.7.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "mysql2": "^3.0.0",
+    "pg": "^8.0.0"
+  },
+  "peerDependenciesMeta": {
+    "mysql2": {
+      "optional": true
+    },
+    "pg": {
+      "optional": true
+    }
+  }
+}

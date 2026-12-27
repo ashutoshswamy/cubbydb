@@ -1,0 +1,44 @@
+## Connect
+
+`RemoteDB` has the same methods and stores data in your own database server. Use it when several servers share data, or when the host has no permanent disk.
+
+```sh
+# for MySQL, take mysql2 instead of pg
+npm install cubbydb pg
+```
+
+```js
+import { RemoteDB } from "cubbydb";
+
+const db = new RemoteDB({ url: process.env.DATABASE_URL });
+await db.add("visits", 1);
+```
+
+## What to expect
+
+It needs MySQL 8 or a current Postgres, and creates its tables (all named `cubby_…`) on first use. On serverless hosts, create it outside the handler and pass `connections: 1`.
+
+Two things differ from a file: `transaction` takes an async callback, and `backup` is left to your server's own tools.
+
+```js
+await db.transaction(async (tx) => {
+  await tx.add("ann.balance", -50);
+  await tx.add("bo.balance", 50);
+});
+```
+
+Writes take turns across all clients, which keeps `add` and transactions exact but limits speed to a few writes per network round trip. It suits bots and small apps, not heavy traffic.
+
+## Sync
+
+Work on a local file and exchange changes with a server, for example between your laptop and a VPS:
+
+```js
+const remote = new RemoteDB({ url: process.env.DATABASE_URL });
+await db.sync(remote); // { pushed: 3, pulled: 1 }
+setInterval(() => db.sync(remote).catch(console.error), 60_000);
+```
+
+Or run `npx cubbydb sync ./data/cubby.sqlite "$DATABASE_URL"`.
+
+If both sides changed the same key, the later change wins, going by each computer's clock. The other value stays in the history of the side where it was replaced. This works on whole keys, so two devices adding to the same counter will not add up. Use `RemoteDB` directly for that.

@@ -1,0 +1,1 @@
+Store data in one file. Fix it in your browser. Below it, a console for trying CubbyDB with buttons to add coins, give a shield, delete and undo.
