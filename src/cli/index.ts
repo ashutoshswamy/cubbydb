@@ -166,7 +166,7 @@ async function main(): Promise<void> {
     assertExists(a);
     const db = new Local(a, { encryptionKey });
     try {
-      db.backup(b);
+      await db.backup(b);
     } finally {
       db.close();
     }

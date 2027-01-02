@@ -1,7 +1,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { isIPv4, isIPv6, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, extname, join } from "node:path";
 import { pipeline } from "node:stream/promises";
@@ -22,6 +22,9 @@ const HOST = "127.0.0.1";
 const DEFAULT_PORT = 5111;
 const PAGE_SIZE = 100;
 const SESSION_MS = 12 * 60 * 60 * 1000;
+/** Wrong passwords allowed from one address in each period. */
+const MAX_ATTEMPTS = 10;
+const ATTEMPTS_MS = 15 * 60 * 1000;
 const MAX_IMPORT_BYTES = 200 * 1024 * 1024;
 
 export interface StudioOptions {
@@ -141,18 +144,40 @@ export async function startStudio(options: StudioOptions): Promise<Studio> {
   let waiting = 0;
   const dummyHash = accounts ? await hashPassword(randomBytes(16).toString("hex")) : "";
 
-  async function signIn(body: Record<string, unknown>): Promise<User> {
+  // So that one visitor can neither keep guessing nor fill the queue for everyone else.
+  const attempts = new Map<string, { count: number; until: number }>();
+
+  /** Counts an attempt until it turns out to be right. Returns a function that takes it back. */
+  function countAttempt(address: string | undefined): () => void {
+    if (address === undefined) return () => {};
+    const now = Date.now();
+    for (const [other, { until }] of attempts) if (until <= now) attempts.delete(other);
+    let mine = attempts.get(address);
+    if (!mine) attempts.set(address, (mine = { count: 0, until: now + ATTEMPTS_MS }));
+    if (mine.count >= MAX_ATTEMPTS) {
+      const minutes = Math.ceil((mine.until - now) / 60_000);
+      throw new HttpError(429, "TOO_MANY", `Too many wrong passwords. Try again in ${minutes} ${minutes === 1 ? "minute" : "minutes"}.`);
+    }
+    mine.count++;
+    return () => mine.count--;
+  }
+
+  async function signIn(body: Record<string, unknown>, address: string | undefined): Promise<User> {
     const { name, password } = body;
     if (typeof name !== "string" || typeof password !== "string" || password.length > 1000) {
       throw new HttpError(400, "BAD_REQUEST", "Enter a name and a password.");
     }
     if (waiting >= 20) throw new HttpError(429, "TOO_MANY", "Too many people are signing in. Try again in a moment.");
+    const takeBack = countAttempt(address);
     waiting++;
     const attempt = signIns.then(async () => {
       const user = await db.read(db.engine.user(name));
       // Takes equally long for a name that does not exist.
       const right = await checkPassword(password, user?.password ?? dummyHash);
-      if (user && right) return user;
+      if (user && right) {
+        takeBack();
+        return user;
+      }
       await new Promise((resolve) => setTimeout(resolve, 400));
       throw new HttpError(401, "SIGN_IN", "The name or password is wrong.");
     });
@@ -200,7 +225,7 @@ export async function startStudio(options: StudioOptions): Promise<Studio> {
       throw new HttpError(403, "BAD_ORIGIN", "Changes are only accepted from Studio itself.");
     }
     if (url.pathname === "/api/session" && req.method === "POST" && accounts) {
-      startSession(res, await signIn(await readBody(req, 16 * 1024)));
+      startSession(res, await signIn(await readBody(req, 16 * 1024), visitorAddress(req, publicOrigin !== undefined)));
       return sendJson(res, {});
     }
 
@@ -246,7 +271,7 @@ export async function startStudio(options: StudioOptions): Promise<Studio> {
     const dir = mkdtempSync(join(tmpdir(), "cubbydb-"));
     try {
       const copy = join(dir, "backup.sqlite");
-      local.backup(copy);
+      await local.backup(copy);
       const name = basename(local.path).replace(/[^\w.-]/g, "_");
       res.writeHead(200, {
         "Content-Type": "application/vnd.sqlite3",
@@ -470,6 +495,24 @@ export async function startStudio(options: StudioOptions): Promise<Studio> {
 
 function toEntry({ key, value, version, createdAt, updatedAt, expiresAt }: Row) {
   return { key, value: JSON.parse(value) as unknown, version, createdAt, updatedAt, expiresAt };
+}
+
+/**
+ * Who a request comes from. Behind a proxy that is the last address in X-Forwarded-For,
+ * the one the proxy added; the visitor can make up those before it. Undefined if the proxy
+ * sends none, because counting everyone as one visitor would lock them all out together.
+ */
+function visitorAddress(req: IncomingMessage, proxied: boolean): string | undefined {
+  const forwarded = [req.headers["x-forwarded-for"]].flat().join(",").split(",").at(-1)!.trim();
+  const address = (proxied ? forwarded : (req.socket.remoteAddress ?? "")).replace(/^::ffff:(?=\d+\.)/i, "");
+  if (isIPv4(address)) return address;
+  if (!isIPv6(address)) return undefined;
+  // One visitor usually has a whole /64 of IPv6 addresses.
+  const [head = "", tail] = address.toLowerCase().split("::");
+  const start = head ? head.split(":") : [];
+  const end = tail ? tail.split(":") : [];
+  const groups = tail === undefined ? start : [...start, ...Array<string>(Math.max(0, 8 - start.length - end.length)).fill("0"), ...end];
+  return groups.slice(0, 4).map((group) => parseInt(group, 16).toString(16)).join(":");
 }
 
 /** null means "I am creating this", so a missing field must not pass for it. */

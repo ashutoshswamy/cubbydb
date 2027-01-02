@@ -58,3 +58,5 @@ setInterval(() => db.sync(remote).catch(console.error), 60_000);
 Or run `npx cubbydb sync ./data/cubby.sqlite "$DATABASE_URL"`.
 
 If both sides changed the same key, the later change wins, going by each computer's clock. The other value stays in the history of the side where it was replaced. This works on whole keys, so two devices adding to the same counter will not add up. Use `RemoteDB` directly for that.
+
+A device can stay away for as long as you like: what was deleted in the meantime is deleted there too, unless it was changed there.

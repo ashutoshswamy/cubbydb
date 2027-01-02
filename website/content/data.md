@@ -34,7 +34,8 @@ await guilds.set("42", { prefix: "!" });
 
 await db.tables(); // [{ name: "guilds", count: 1 }]
 await guilds.clear(); // empties it
-await db.dropTable("guilds"); // cannot be undone
+await db.renameTable("guilds", "servers");
+await db.dropTable("servers"); // cannot be undone
 ```
 
 ## Lists and filters
@@ -86,7 +87,7 @@ Filters and sorting read through the whole table. That is fast for thousands of 
 await db.index("balance");
 ```
 
-An index speeds up every condition except `ne` and `contains`, and sorting if the field holds only numbers. Encrypted databases cannot have one, because it would store the field unencrypted.
+An index speeds up every condition except `ne` and `contains`, and sorting. Encrypted databases cannot have one, because it would store the field unencrypted.
 
 ## Watch for changes
 

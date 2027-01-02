@@ -23,6 +23,7 @@
 | `limit(key, { max, per })` | Counts one use; returns `{ allowed, remaining, resetIn }` |
 | `table(name)` | The same methods on a separate table |
 | `tables()`, `dropTable(name)` | Lists the tables with their sizes, or removes one for good |
+| `renameTable(from, to)` | Gives a table another name; returns whether it existed |
 | `transaction(fn)` | Saves every change, or none |
 | `export()`, `import(data)` | Everything as plain data, and back |
 | `backup(path)` | Copies the file, even while it is in use |

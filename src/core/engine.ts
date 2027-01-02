@@ -137,10 +137,15 @@ type SortKey = { by: number | string; key: string };
 const COLUMNS = (value = "value") =>
   `tbl, "key", ${value} AS value, version, created_at AS "createdAt", updated_at AS "updatedAt", expires_at AS "expiresAt"`;
 const ALIVE = "(expires_at IS NULL OR expires_at > ?)";
+const HOUR_MS = 60 * 60 * 1000;
+/** Deletion notes are kept at least this long where sync may need them. */
+const SYNCED_NOTES_MS = 30 * 24 * HOUR_MS;
+/** `version` was the latest change at `at`. Notes up to `pruned` are gone. */
+type PruneMark = { version: number; at: number; pruned: number };
 const BATCH_ROWS = 200;
 const BATCH_CHARS = 1024 * 1024;
 
-const idText = ({ tbl, key }: Id) => `${tbl}\0${key}`;
+export const idText = ({ tbl, key }: Id) => `${tbl}\0${key}`;
 const idParams = (ids: Id[]): Param[] => ids.flatMap(({ tbl, key }) => [tbl, key]);
 const matchIds = (ids: Id[]) => `(${ids.map(() => '(tbl = ? AND "key" = ?)').join(" OR ")})`;
 const placeholders = (rows: number, columns: number) => Array(rows).fill(`(${Array(columns).fill("?").join(", ")})`).join(", ");
@@ -173,6 +178,9 @@ const SCAN_ROWS = 500;
  */
 const indexText = (value: string | boolean | null) => (typeof value === "string" ? `s${Buffer.from(value.slice(0, 64), "utf16le").swap16().toString("hex")}` : String(value));
 
+/** Whether `indexText` may have left something out. */
+const isCut = (text: string) => text.length > 64 * 4;
+
 /** Numbers come before text, and equal values are in key order. */
 function compareSort(a: SortKey, b: SortKey): number {
   if (typeof a.by !== typeof b.by) return typeof a.by === "number" ? -1 : 1;
@@ -188,6 +196,8 @@ export class Engine {
   readonly options: EngineOptions;
   #cipher: Cipher | undefined;
   #history = 10;
+  /** When to look again for deletion notes to remove. */
+  #pruneAt = 0;
 
   constructor(dialect: Dialect, options: Partial<EngineOptions>) {
     const { maxValueBytes = 5 * 1024 * 1024, history, encryptionKey } = options;
@@ -206,13 +216,48 @@ export class Engine {
   *begin(): Step<void> {
     // Locking the one counter row lets a single writer in at a time, as SQLite does.
     if (this.dialect !== "sqlite") yield* select("SELECT version FROM cubby_counter WHERE id = 1 FOR UPDATE");
+    yield* this.#prune();
     const now = Date.now();
     if ((yield* select("SELECT tbl FROM cubby_entries WHERE expires_at <= ? LIMIT 1", now)).length === 0) return;
     // Sync must hear about these too: the other side may hold an older value that never expires.
     // Dated by the last write, so that a later change over there wins.
     const version = yield* this.#nextVersions(1);
     yield* run(`INSERT INTO cubby_deletions (tbl, "key", version, deleted_at) SELECT tbl, "key", ${version}, updated_at FROM cubby_entries WHERE expires_at <= ?`, now);
+    // What expires is gone for good, and so are its earlier values.
+    yield* run('DELETE FROM cubby_history WHERE (tbl, "key") IN (SELECT tbl, "key" FROM cubby_entries WHERE expires_at <= ?)', now);
     yield* run("DELETE FROM cubby_entries WHERE expires_at <= ?", now);
+  }
+
+  /**
+   * Removes old deletion notes. They have no date of their own that could be used (an expired
+   * key is dated by its last write), so this remembers the change number of some moment, and
+   * once that is long enough ago, removes every note up to that number.
+   */
+  *#prune(): Step<void> {
+    const now = Date.now();
+    if (now < this.#pruneAt) return;
+    this.#pruneAt = now + HOUR_MS;
+    const mark = yield* this.#pruneMark();
+    // A server cannot know who syncs with it. A file that never did only needs its notes for watch().
+    const synced = this.dialect !== "sqlite" || (yield* select("SELECT name FROM cubby_meta WHERE name LIKE 'sync:%' LIMIT 1")).length > 0;
+    if (mark && now >= mark.at && now - mark.at < (synced ? SYNCED_NOTES_MS : HOUR_MS)) return;
+    let pruned = mark?.pruned ?? 0;
+    // A mark from the future means that the clock was wrong, so start over from now.
+    if (mark && now >= mark.at) {
+      yield* run("DELETE FROM cubby_deletions WHERE version <= ?", mark.version);
+      pruned = mark.version;
+    }
+    yield* this.setMeta("prune", JSON.stringify({ version: yield* this.version(), at: now, pruned } satisfies PruneMark));
+  }
+
+  *#pruneMark(): Step<PruneMark | undefined> {
+    const saved = yield* this.meta("prune");
+    return saved === undefined ? undefined : (JSON.parse(saved) as PruneMark);
+  }
+
+  /** Deletions up to this change number may be forgotten. */
+  *pruned(): Step<number> {
+    return (yield* this.#pruneMark())?.pruned ?? 0;
   }
 
   /** Whether opening may have to save a setting. */
@@ -594,7 +639,7 @@ export class Engine {
     return n;
   }
 
-  /** One page ordered by a field. Reads the whole table, unless the field has an index and holds only numbers. */
+  /** One page ordered by a field. Reads the whole table, unless the field has an index. */
   *#sorted(
     tbl: string,
     options: { sort: string | true; desc: boolean; limit: number; prefix: string | undefined; cursor: string | undefined; test: ((value: unknown) => boolean) | undefined; narrow: Sql[] },
@@ -618,25 +663,45 @@ export class Engine {
     };
 
     const index = (yield* this.#indexes()).find((other) => other.tbl === tbl && other.field === sort);
-    const hasText = index && (yield* select("SELECT idx FROM cubby_index_rows WHERE idx = ? AND str >= 's' AND str < 't' LIMIT 1", index.id)).length > 0;
-    if (index && !hasText && typeof after?.by !== "string") {
+    if (index) {
       const [sign, order] = desc ? ["<", "DESC"] : [">", "ASC"];
       const size = Math.max(test ? SCAN_ROWS : 0, limit + 1);
-      let from: { num: number; key: string } | undefined = after && { num: after.by as number, key: after.key };
-      for (;;) {
-        const conditions: Sql[] = [["idx = ? AND num IS NOT NULL", index.id], ...narrow];
-        if (from) conditions.push([`(num ${sign} ? OR (num = ? AND "key" ${sign} ?))`, from.num, from.num, from.key]);
-        const range = prefixRange(prefix);
-        if (range) conditions.push(range);
-        const ids = yield* select<{ key: string; num: number }>(
-          `SELECT "key", num FROM cubby_index_rows WHERE ${conditions.map(([sql]) => sql).join(" AND ")} ORDER BY num ${order}, "key" ${order} LIMIT ${size}`,
-          ...conditions.flatMap(([, ...params]) => params as Param[]),
-        );
-        // Leaves out entries that have expired but are not deleted yet.
-        for (const row of (yield* this.find(ids.map(({ key }) => ({ tbl, key })))).values()) add(row);
-        if (found.length > limit || ids.length < size) return finish();
-        from = ids.at(-1)!;
+      const range = prefixRange(prefix);
+      for (const column of desc ? (["str", "num"] as const) : (["num", "str"] as const)) {
+        // Where to go on from. Without a key, at the first row with this value.
+        let from: { at: number | string; key?: string } | undefined;
+        if (after) {
+          const inText = typeof after.by === "string";
+          if (inText === (column === "num")) {
+            // The cursor is in the other column: either this one is done, or it has not begun.
+            if (inText !== desc) continue;
+          } else if (typeof after.by === "string") {
+            const at = indexText(after.by);
+            from = isCut(at) ? { at } : { at, key: after.key };
+          } else from = { at: after.by, key: after.key };
+        }
+        for (;;) {
+          // Fixed values are in the text column too, but are not sorted.
+          const conditions: Sql[] = [[column === "num" ? "idx = ? AND num IS NOT NULL" : "idx = ? AND str >= 's' AND str < 't'", index.id], ...narrow];
+          if (from?.key !== undefined) conditions.push([`(${column} ${sign} ? OR (${column} = ? AND "key" ${sign} ?))`, from.at, from.at, from.key]);
+          else if (from) conditions.push([`${column} ${sign}= ?`, from.at]);
+          if (range) conditions.push(range);
+          const ids = yield* select<{ key: string; at: number | string }>(
+            `SELECT "key", ${column} AS at FROM cubby_index_rows WHERE ${conditions.map(([sql]) => sql).join(" AND ")} ORDER BY ${column} ${order}, "key" ${order} LIMIT ${size}`,
+            ...conditions.flatMap(([, ...params]) => params as Param[]),
+          );
+          // Leaves out entries that have expired but are not deleted yet.
+          for (const row of (yield* this.find(ids.map(({ key }) => ({ tbl, key })))).values()) add(row);
+          if (ids.length < size) break;
+          from = ids.at(-1)!;
+          // Long texts that begin the same are in key order here, so the last of them may still be out of place.
+          const cut = typeof from.at === "string" && isCut(from.at) ? from.at : undefined;
+          const sure = cut === undefined ? found.length : found.filter(({ by }) => typeof by === "number" || indexText(by) !== cut).length;
+          if (sure > limit) return finish();
+        }
+        if (found.length > limit) break;
       }
+      return finish();
     }
 
     let cursor: string | undefined;
@@ -693,9 +758,15 @@ export class Engine {
     checkName(key, "Key");
     const rows = yield* select<{ key: string; version: number; value: string; savedAt: number; replacedAt: number }>(
       `SELECT "key", version, value, saved_at AS "savedAt", replaced_at AS "replacedAt"
-       FROM cubby_history WHERE tbl = ? AND "key" = ? ORDER BY version DESC`,
+       FROM cubby_history WHERE tbl = ? AND "key" = ?
+         AND NOT EXISTS (SELECT 1 FROM cubby_entries WHERE tbl = ? AND "key" = ? AND expires_at <= ?)
+       ORDER BY version DESC`,
       tbl,
       key,
+      // An expired entry stays until the next write, but its history must not be seen.
+      tbl,
+      key,
+      Date.now(),
     );
     return rows.map((row) => {
       const { version, value, savedAt, replacedAt } = this.#open(row);
@@ -821,6 +892,10 @@ export class Engine {
       });
       if (!preview && changes.length > 0) yield* this.write(changes);
     }
+    // Tables without entries.
+    for (const name of preview ? [] : new Set(data.tables.map((table) => table.name))) {
+      if (!(yield* this.hasTable(name))) yield* this.createTable(name);
+    }
     return result;
   }
 
@@ -833,6 +908,19 @@ export class Engine {
     for (const row of rows) changes.set(idText(row), this.#open(row));
     for (const row of deletions) changes.set(idText(row), { ...row, value: null, expiresAt: null });
     return { version, changes };
+  }
+
+  /** Which entries there are, without their values. */
+  *ids(): Step<(Id & { version: number; updatedAt: number })[]> {
+    return yield* select(`SELECT tbl, "key", version, updated_at AS "updatedAt" FROM cubby_entries WHERE ${ALIVE}`, Date.now());
+  }
+
+  /** Deletes the entries `isKnown` picks that are missing from `others`, the ids on the other side of a sync. */
+  *deleteMissing(others: Set<string>, isKnown: (version: number) => boolean): Step<number> {
+    const gone = (yield* this.ids()).filter((id) => isKnown(id.version) && !others.has(idText(id)));
+    // Nobody knows when it was deleted. Dated by the last write, a later change on a third device still wins.
+    yield* this.write(gone.map(({ tbl, key, updatedAt }) => ({ tbl, key, value: null, expiresAt: null, updatedAt })));
+    return gone.length;
   }
 
   /** Writes changes from the other side of a sync, leaving out those already here. Returns how many were new. */

@@ -1,10 +1,11 @@
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import type { Backend } from "./backend.js";
 import { Engine, type EngineOptions } from "./engine.js";
 import { CubbyError } from "./errors.js";
 import { migrations, SCHEMA_VERSION } from "./schema.js";
-import { Sqlite } from "./sqlite.js";
+import { BUSY_TIMEOUT_MS, busyError, Sqlite } from "./sqlite.js";
 import { runSync, type Query, type Result, type Step } from "./steps.js";
 
 /** The SQLite file. */
@@ -14,6 +15,8 @@ export class Local {
   #db: Sqlite;
   #closed = false;
   #inTransaction = false;
+  /** Settles when every call that waits for its turn is done. */
+  #waiting: Promise<void> | undefined;
   /** The first database error inside the running transaction. */
   #failure: unknown;
 
@@ -51,7 +54,7 @@ export class Local {
       return;
     }
     this.#db.exec("PRAGMA journal_mode = WAL");
-    this.transaction(() => {
+    this.#transaction(() => {
       // Asked again: another process may have upgraded it while we waited for the lock.
       const from = this.#schemaVersion();
       if (from < SCHEMA_VERSION) {
@@ -106,19 +109,14 @@ export class Local {
     return runSync(step, this.#execute);
   }
 
-  /** Joins the running transaction, or runs in one of its own. */
-  write<T>(step: Step<T>): T {
-    if (this.#inTransaction) return this.read(step);
-    return this.transaction(() => {
-      this.read(this.engine.begin());
-      return this.read(step);
-    });
+  /** IMMEDIATE takes the write lock before reading, so no other process can change a value between our read and our write. */
+  #transaction<T>(fn: () => T): T {
+    this.#db.exec("BEGIN IMMEDIATE");
+    return this.#finish(fn);
   }
 
-  /** IMMEDIATE takes the write lock before reading, so no other process can change a value between our read and our write. */
-  transaction<T>(fn: () => T, begin: "BEGIN IMMEDIATE" | "BEGIN" = "BEGIN IMMEDIATE"): T {
-    this.assertOpen();
-    this.#db.exec(begin);
+  /** Runs the rest of a transaction that has begun. */
+  #finish<T>(fn: () => T): T {
     this.#inTransaction = true;
     this.#failure = undefined;
     try {
@@ -135,10 +133,46 @@ export class Local {
     }
   }
 
-  /** Copies the database as it is now into a new file. Other processes can keep writing. */
-  backup(target: string): void {
+  /**
+   * Runs `fn` at once, or after the calls that are already waiting, so that calls keep their order.
+   * With `begin`, it runs in a transaction. If another process holds the lock, this waits
+   * up to 5 seconds for it without blocking the program.
+   */
+  async #inTurn<T>(fn: () => T, begin?: "BEGIN IMMEDIATE" | "BEGIN"): Promise<T> {
     this.assertOpen();
-    this.#db.execute({ sql: "VACUUM INTO ?", params: [resolve(target)] });
+    if (!this.#waiting) {
+      if (!begin) return fn();
+      if (this.#db.tryExec(begin)) return this.#finish(fn);
+    }
+    const turn = (this.#waiting ?? Promise.resolve()).then(async () => {
+      this.assertOpen();
+      if (!begin) return fn();
+      const deadline = Date.now() + BUSY_TIMEOUT_MS;
+      while (!this.#db.tryExec(begin)) {
+        if (Date.now() >= deadline) throw busyError();
+        await sleep(1);
+        this.assertOpen();
+      }
+      return this.#finish(fn);
+    });
+    const settled: Promise<void> = turn.then(() => {}, () => {}).then(() => {
+      if (this.#waiting === settled) this.#waiting = undefined;
+    });
+    this.#waiting = settled;
+    return turn;
+  }
+
+  /** Runs `fn` in a write transaction. */
+  async write<T>(fn: () => T): Promise<T> {
+    return this.#inTurn(() => {
+      this.read(this.engine.begin());
+      return fn();
+    }, "BEGIN IMMEDIATE");
+  }
+
+  /** Copies the database as it is now into a new file. Other processes can keep writing. */
+  async backup(target: string): Promise<void> {
+    await this.#inTurn(() => this.#db.execute({ sql: "VACUUM INTO ?", params: [resolve(target)] }));
   }
 
   close(): void {
@@ -147,7 +181,7 @@ export class Local {
     this.#closed = true;
   }
 
-  /** The work is synchronous, so concurrent calls can never interleave. */
+  /** Each step is synchronous, so concurrent calls can never interleave. */
   asBackend(): Backend {
     const outside = () => {
       this.assertOpen();
@@ -160,19 +194,20 @@ export class Local {
       location: this.path,
       read: async (step) => {
         outside();
-        return this.read(step);
+        return this.#inTurn(() => this.read(step));
       },
       write: async (step) => {
         outside();
-        return this.write(step);
+        return this.write(() => this.read(step));
       },
       snapshot: async (step) => {
         outside();
-        return this.transaction(() => this.read(step), "BEGIN");
+        return this.#inTurn(() => this.read(step), "BEGIN");
       },
       close: async () => {
-        if (this.#inTransaction) outside();
-        this.close();
+        if (this.#closed) return;
+        outside();
+        await this.#inTurn(() => this.close());
       },
     };
   }

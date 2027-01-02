@@ -369,6 +369,19 @@ export abstract class Database<S extends object = Record<string, unknown>> exten
     return this.#backend.read(this.#backend.engine.tables());
   }
 
+  /** Gives a table another name. Its entries, history and indexes stay. Returns whether it existed. */
+  async renameTable(from: keyof S & string, to: keyof S & string): Promise<boolean> {
+    checkName(to, "Table name");
+    const { engine } = this.#backend;
+    return this.#backend.write((function* () {
+      if (!(yield* engine.hasTable(from))) return false;
+      if (from === to) return true;
+      if (yield* engine.hasTable(to)) throw new CubbyError("INVALID_PATH", `A table named "${to}" already exists.`);
+      yield* engine.renameTable(from, to);
+      return true;
+    })());
+  }
+
   /** Removes a table with its entries, their history and its indexes. This cannot be undone. Returns whether it existed. */
   async dropTable(name: keyof S & string): Promise<boolean> {
     const { engine } = this.#backend;
@@ -414,11 +427,10 @@ export class CubbyDB<S extends object = Record<string, unknown>> extends Databas
     let done = false;
     const tx = new Transaction<S>(local.engine, (step) => {
       if (done) throw finished();
-      return local.write(step);
+      return local.read(step);
     });
-    try {
-      return local.transaction(() => {
-        local.read(local.engine.begin());
+    return local.write(() => {
+      try {
         const result = fn(tx);
         if (typeof (result as PromiseLike<unknown> | null)?.then === "function") {
           // It will fail on its next tx call; the error below already says why.
@@ -426,16 +438,17 @@ export class CubbyDB<S extends object = Record<string, unknown>> extends Databas
           throw new CubbyError("TYPE_MISMATCH", "transaction() needs a synchronous callback. Do async work before it. Nothing was saved.");
         }
         return result;
-      });
-    } finally {
-      done = true;
-    }
+      } finally {
+        // At once: a later tx call would be saved on its own.
+        done = true;
+      }
+    });
   }
 
   /** Copies the database into a new file, even while other processes are writing. */
   async backup(path: string): Promise<void> {
     if (this.#local.inTransaction) throw new CubbyError("TYPE_MISMATCH", "backup() cannot run inside a transaction.");
-    this.#local.backup(path);
+    await this.#local.backup(path);
   }
 
   /** Exchanges changes with a server. If both sides changed a key, the later change wins. */

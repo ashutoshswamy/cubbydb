@@ -189,6 +189,20 @@ describe("transactions", () => {
   });
 });
 
+test("renameTable keeps entries and history, and never overwrites", async () => {
+  await db.table("a").set("k", 1);
+  await db.table("a").set("k", 2);
+  await db.set("x", 1);
+  await expect(db.renameTable("a", "main")).rejects.toEqual(code("INVALID_PATH"));
+  await expect(db.renameTable("a", "")).rejects.toEqual(code("INVALID_PATH"));
+  expect(await db.renameTable("missing", "b")).toBe(false);
+  expect(await db.renameTable("a", "a")).toBe(true);
+  expect(await db.renameTable("a", "b")).toBe(true);
+  expect((await db.tables()).map(({ name }) => name)).toEqual(["b", "main"]);
+  expect(await db.table("b").undo("k")).toBe(true);
+  expect(await db.table("b").get("k")).toBe(1);
+});
+
 describe("the file", () => {
   test("is created with its folder, survives reopening, and closes twice", async () => {
     const path = join(dirname(tempFile()), "deep/er/x.sqlite");
@@ -236,5 +250,34 @@ describe("the file", () => {
     await file.set("a", 1);
     raw.close();
     await file.close();
+  });
+
+  test("waiting for a lock does not block the program, and calls keep their order", async () => {
+    const path = tempFile();
+    const file = new CubbyDB({ path });
+    await file.set("list", []);
+    const raw = new DatabaseSync(path);
+    raw.exec("BEGIN IMMEDIATE");
+    let ticks = 0;
+    const timer = setInterval(() => ticks++, 10);
+    const calls = [
+      file.push("list", 1),
+      file.transaction((tx) => tx.push("list", 2)),
+      file.get("list"),
+      file.push("list", 3),
+      file.backup(`${path}.bak`),
+      file.close(),
+    ];
+    const late = expect(file.get("list")).rejects.toEqual(code("CLOSED"));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(ticks).toBeGreaterThan(10);
+    clearInterval(timer);
+    raw.exec("ROLLBACK");
+    expect((await Promise.all(calls)).slice(0, 4)).toEqual([[1], [1, 2], [1, 2], [1, 2, 3]]);
+    await late;
+    raw.close();
+    const copy = new CubbyDB({ path: `${path}.bak` });
+    expect(await copy.get("list")).toEqual([1, 2, 3]);
+    await copy.close();
   });
 });

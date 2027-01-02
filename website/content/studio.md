@@ -58,4 +58,6 @@ studio.example.com {
 }
 ```
 
-With nginx, also add `proxy_set_header Host $host;` and `proxy_buffering off;`.
+With nginx, also add `proxy_set_header Host $host;`, `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` and `proxy_buffering off;`.
+
+After 10 wrong passwords within 15 minutes, an address has to wait. Studio takes the address from the `X-Forwarded-For` header, so your proxy must set it; Caddy does so by itself.

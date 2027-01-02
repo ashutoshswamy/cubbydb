@@ -3,7 +3,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { CubbyError } from "./errors.js";
 import type { Query, Result } from "./steps.js";
 
-const BUSY_TIMEOUT_MS = 5000;
+export const BUSY_TIMEOUT_MS = 5000;
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
 
@@ -34,6 +34,17 @@ export class Sqlite {
 
   exec(sql: string): void {
     this.#call(() => this.#db.exec(sql));
+  }
+
+  /** Like `exec`, but returns false instead of waiting if another process holds the lock. */
+  tryExec(sql: string): boolean {
+    try {
+      this.#db.exec(sql);
+      return true;
+    } catch (error) {
+      if (isBusy(error)) return false;
+      throw sqliteError(error);
+    }
   }
 
   execute({ sql, params }: Query): Result {
@@ -69,6 +80,9 @@ export class Sqlite {
    * SQLite's own busy_timeout backs off to 100 ms between tries, so a process
    * writing in a tight loop can starve another one past the timeout. It is also
    * skipped when switching to WAL. Polling every millisecond avoids both.
+   *
+   * This blocks the whole program, so it is only for opening a file and for the
+   * rare lock on a read. Writes wait for their turn in Local instead.
    */
   #call<T>(fn: () => T): T {
     const deadline = Date.now() + BUSY_TIMEOUT_MS;
@@ -76,22 +90,28 @@ export class Sqlite {
       try {
         return fn();
       } catch (error) {
-        const { code, errcode, message } = error as { code?: string; errcode?: number; message: string };
-        if (code !== "ERR_SQLITE_ERROR") throw error;
-        // Deno leaves out the number for some calls.
-        const primary = errcode === undefined ? (message === "database is locked" ? SQLITE_BUSY : 0) : errcode & 0xff;
-        if (primary !== SQLITE_BUSY && primary !== SQLITE_LOCKED) {
-          throw new CubbyError("DATABASE_ERROR", `SQLite failed: ${message}`, { cause: error });
-        }
-        if (Date.now() >= deadline) {
-          throw new CubbyError(
-            "DATABASE_BUSY",
-            "Another process kept the database locked for 5 seconds. Try again, or close the program holding it.",
-            { cause: error },
-          );
-        }
+        if (!isBusy(error)) throw sqliteError(error);
+        if (Date.now() >= deadline) throw busyError(error);
         Atomics.wait(sleeper, 0, 0, 1);
       }
     }
   }
+}
+
+function isBusy(error: unknown): boolean {
+  const { code, errcode, message } = error as { code?: string; errcode?: number; message: string };
+  if (code !== "ERR_SQLITE_ERROR") return false;
+  // Deno leaves out the number for some calls.
+  if (errcode === undefined) return message === "database is locked";
+  return (errcode & 0xff) === SQLITE_BUSY || (errcode & 0xff) === SQLITE_LOCKED;
+}
+
+/** Turns SQLite's own errors into ours and leaves others alone. */
+function sqliteError(error: unknown): unknown {
+  const { code, message } = error as { code?: string; message: string };
+  return code === "ERR_SQLITE_ERROR" ? new CubbyError("DATABASE_ERROR", `SQLite failed: ${message}`, { cause: error }) : error;
+}
+
+export function busyError(cause?: unknown): CubbyError {
+  return new CubbyError("DATABASE_BUSY", "Another process kept the database locked for 5 seconds. Try again, or close the program holding it.", { cause });
 }

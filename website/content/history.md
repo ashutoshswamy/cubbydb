@@ -13,7 +13,7 @@ await db.restore("ann", versions[0].version);
 
 The last 10 values of every key are kept. Changing only the expiry does not count as a new value. Change that with the `history` option; 0 turns it off. The setting is saved in the database.
 
-Deleted values stay in the history too. If something must really be gone, call `clearHistory(key)` after deleting it. When a key expires, its last value is not kept, but the ones before it are.
+Deleted values stay in the history too. If something must really be gone, call `clearHistory(key)` after deleting it. When a key expires, its earlier values are forgotten with it.
 
 In Studio, open an entry and press the clock to see its earlier versions.
 

@@ -106,7 +106,7 @@ describe.each(targets)("on %s", (_name, url, options) => {
 
   // Every query must give the same answer with an index as without one.
   test("sorting and filtering, with and without an index", async () => {
-    const values: unknown[] = [5, -3, 2.5, 5, 0, 1e300, 40, "b", "a", "é", "😀", "\u{ffff}", `${"x".repeat(70)}1`, `${"x".repeat(70)}2`, "", true, false, null, [1], { a: 1 }];
+    const values: unknown[] = [5, -3, 2.5, 5, 0, 1e300, 40, "b", "a", "é", "😀", "\u{ffff}", `${"x".repeat(70)}2`, `${"x".repeat(70)}1`, ...["5", "3", "4", "1", "2", "3"].map((end) => "y".repeat(64) + end), "", true, false, null, [1], { a: 1 }];
     const plain = db.table("plain");
     const fast = db.table("fast");
     const numbers = db.table("numbers");
@@ -150,9 +150,13 @@ describe.each(targets)("on %s", (_name, url, options) => {
     for (const desc of [false, true]) {
       const order = await all(plain, { sort: "v", desc });
       expect(await all(fast, { sort: "v", desc })).toEqual(order);
-      expect(order).toHaveLength(15);
+      expect(order).toHaveLength(21);
       const ascending = ["k1", "k4", "k2", "k0", "k3", "k6", "k5"];
       expect(await all(numbers, { sort: "v", desc })).toEqual(desc ? ascending.reverse() : ascending);
+      for (const where of [{ v: { gte: 1 } }, { v: { gte: "b" } }]) {
+        const query = { sort: "v", desc, prefix: "k", where };
+        expect(await all(fast, query)).toEqual(await all(plain, query));
+      }
       const some = { sort: "v", desc, prefix: "k", where: { v: { gte: 1 } } };
       expect(await all(numbers, some)).toEqual(desc ? ["k5", "k6", "k3", "k0", "k2"] : ["k2", "k0", "k3", "k6", "k5"]);
     }
@@ -244,6 +248,21 @@ describe.each(targets)("on %s", (_name, url, options) => {
     await expect(db.set("a", 1, { ttl: 0 })).rejects.toEqual(code("INVALID_VALUE"));
   });
 
+  test("an expired key takes its history with it", async () => {
+    for (const key of ["code", "other"]) {
+      await db.set(key, "first");
+      await db.set(key, "second", key === "code" ? { ttl: 200 } : {});
+    }
+    expect(await db.history("code")).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    // Before a write has cleaned up, and after.
+    expect(await db.history("code")).toEqual([]);
+    await db.set("x", 1);
+    expect(await db.history("code")).toEqual([]);
+    expect(await db.undo("code")).toBe(false);
+    expect(await db.history("other")).toHaveLength(1);
+  });
+
   test("history, undo and restore", async () => {
     for (let i = 0; i <= 12; i++) await db.set("k", { i });
     const versions = await db.history<{ i: number }>("k");
@@ -316,8 +335,12 @@ describe.each(targets)("on %s", (_name, url, options) => {
     await db.set("a", { n: 1 });
     await db.set("b", 2, { ttl: 60_000 });
     await db.table("__proto__").set("x", "y");
+    await db.table("empty").set("x", 1);
+    await db.table("empty").delete("x");
     const data = JSON.parse(JSON.stringify(await db.export()));
     const copy = new CubbyDB({ path: ":memory:" });
+    await copy.import(data, { preview: true });
+    expect(await copy.tables()).toEqual([{ name: "main", count: 0 }]);
     expect(await copy.import(data)).toEqual({ added: 3, replaced: 0, skipped: 0, unchanged: 0 });
     expect(await copy.export()).toEqual(data);
     await copy.close();

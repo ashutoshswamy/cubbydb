@@ -28,11 +28,23 @@ jobs:
         with: { node-version: 24, cache: npm }
       - run: npm ci
       - run: npm test
+      - run: npm run typecheck
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test
       - run: npm pack
       - uses: actions/upload-artifact@v4
         with: { name: package, path: cubbydb-*.tgz }
+  website:
+    runs-on: ubuntu-latest
+    defaults:
+      run: { working-directory: website }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm, cache-dependency-path: website/package-lock.json }
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
   smoke:
     needs: test
     strategy:

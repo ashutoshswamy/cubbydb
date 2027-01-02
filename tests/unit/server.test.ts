@@ -259,6 +259,30 @@ test("accounts: sign in, roles, sign out, removal and a public address", async (
   await db.close();
 });
 
+test("wrong passwords are limited for each address", async () => {
+  const file = tempFile();
+  db = new CubbyDB({ path: file });
+  const backend = Database.backendOf(db);
+  await backend.write(backend.engine.saveUser({ name: "ann", role: "editor", password: await hashPassword("password-ann") }));
+  studio = await startStudio({ database: file, port: 0, publicUrl: "https://studio.example.com" });
+  headers = { Host: "studio.example.com", Origin: "https://studio.example.com" };
+  const signIn = async (from: string | undefined, password = "password-ann") =>
+    (await call("POST", "/api/session", { name: "ann", password }, { "X-Forwarded-For": from })).status;
+  // Signing in correctly does not count. The addresses before the last one are made up by the visitor.
+  expect(await signIn("203.0.113.5")).toBe(200);
+  for (const from of [(i: number) => `10.0.0.${i}, 203.0.113.5`, (i: number) => `2001:db8:0:1::${i}`]) {
+    const tries = await Promise.all(Array.from({ length: 11 }, (_, i) => signIn(from(i + 1), "wrong")));
+    expect(tries.filter((status) => status === 401)).toHaveLength(10);
+    expect(tries.filter((status) => status === 429)).toHaveLength(1);
+  }
+  expect(await signIn("203.0.113.5")).toBe(429);
+  expect(await signIn("::ffff:203.0.113.5")).toBe(429);
+  expect(await signIn("2001:db8:0:1:ffff::1")).toBe(429);
+  for (const other of ["203.0.113.6", "::ffff:203.0.113.6", "2001:db8:0:2::1", "2001:db8::1", undefined]) expect(await signIn(other), other).toBe(200);
+  await studio.close();
+  await db.close();
+});
+
 test("--read-only is enforced by the server", async () => {
   await open(true);
   expect((await call("GET", "/api/tables")).body.readOnly).toBe(true);
